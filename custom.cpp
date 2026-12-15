@@ -244,6 +244,7 @@ static int current_linear_vblank_lines;
 static int current_linear_vpos_vb_start, current_linear_vpos_vb_end, current_linear_vpos_vb_vsync;
 static int current_linear_vpos_temp, current_linear_hpos_temp;
 static int current_linear_temp_change;
+static int hb_change_detect;
 static int linear_vpos_values_changed;
 static bool display_redraw;
 static int display_hstart_cyclewait_start, display_hstart_cyclewait_cnt, display_hstart_cyclewait_end;
@@ -415,7 +416,6 @@ static evt_t cop1lc2_cck, cop2lc2_cck;
 static bool agnus_phsync, agnus_phblank;
 static evt_t agnus_phblank_start_tmp, agnus_phblank_start, agnus_phblank_end, agnus_hsync_start, agnus_vsync_start;
 static int hsync_ccks;
-static int current_linear_hs_hb_dist;
 static evt_t agnus_hsstrt_cck, agnus_hsstop_cck;
 static int agnus_hslen_cck, agnus_hslen_cck_prev, agnus_hslen_cck_cnt, current_agnus_hslen_cck;
 static evt_t agnus_phsstrt_cck, agnus_phsstop_cck;
@@ -1993,15 +1993,49 @@ static void init_beamcon0(void)
 	maxvpos_display = vsync_lines;
 	int hsync_ccks2 = custom_fastmode ? maxhpos_short : hsync_ccks;
 
-	int hbs = -1, hbe = -1, hblen = 0, total = 0;
+	if (hb_change_detect >= 0) {
+		hb_change_detect = 5;
+	} else {
+		hb_change_detect = 0;
+	}
+
+	int hbs = -1, hbe = -1, hblen = 0;
+	display_hstart_cyclewait_start = 0;
+	display_hstart_cyclewait_end = 0;
+	int ht = hsync_ccks2 * 2;
 	if (currprefs.cs_hvcsync < HVSYNC_SYNCPOS && currprefs.gfx_overscanmode < OVERSCANMODE_EXTREME) {
+		int total = 0, len = 0;
 		// get hblank start and end (relative to HSYNC start)
-		denise_get_hboffsets(&hbs, &hbe, &hblen, &total);
+		denise_get_hboffsets(&hbs, &hbe, &len, &total);
+		denise_get_hbstate(true);
 		// convert to lores pixels
-		hblen /= 4;
 		hbs /= 4;
 		hbe /= 4;
-		total /= 4;
+		if (current_agnus_hslen_cck > 0) {
+			// limit horizontal blanking positioning to sane range.
+			int hbemin = current_agnus_hslen_cck * 2;
+			int hbemax = ht * 25 / 100;
+			int hbsmin = ht * 6 / 100;
+
+			if (hbemin < ht * 3 / 100) {
+				hbemin = ht * 3 / 100;
+			}
+			if (hbe > hbemax) {
+				hbe = hbemax;
+			}
+			if (hbe < hbemin) {
+				hbe = hbemin;
+			}
+			if (hbs < -hbsmin) {
+				hbs = -hbsmin;
+			}
+			if (hbs > 0) {
+				hbs = 0;
+			}
+		}
+	} else {
+		hbs = -(ht * 1 / 100);
+		hbe = current_agnus_hslen_cck * 2 + ht * 3 / 100;
 	}
 	int hsylen = current_agnus_hslen_cck;
 	hsylen *= 2;
@@ -2009,12 +2043,10 @@ static void init_beamcon0(void)
 	if (hbe < hsylen) {
 		hbe = hsylen;
 	}
-	if (hblen < 0) {
-		hblen = 0;
-	}
+	hblen = hbe - hbs;
+	maxhpos_display = ht - hblen;
 	display_hstart_cyclewait_start = hbe / 2;
 	display_hstart_cyclewait_end = -hbs / 2;
-	maxhpos_display = hsync_ccks2 * 2 - hblen;
 
 	if (currprefs.gfx_overscanmode < OVERSCANMODE_BROADCAST) {
 		// one pixel row missing from right border if OCS
@@ -2028,7 +2060,7 @@ static void init_beamcon0(void)
 			maxvpos_display--;
 		}
 	} else if (currprefs.gfx_overscanmode >= OVERSCANMODE_ULTRA) {
-		maxhpos_display = hsync_ccks2 * 2;
+		maxhpos_display = ht;
 		display_hstart_cyclewait_start = 0;
 		display_hstart_cyclewait_end = 0;
 	}
@@ -5089,8 +5121,13 @@ static void vsync_check_vsyncmode(void)
 		}
 	}
 
-	if (!current_linear_temp_change && denise_get_hbstate(false) && currprefs.cs_hvcsync < HVSYNC_SYNCPOS) {
-		current_linear_temp_change = 3;
+	// Detect horizontal blanking changes for few frames after mode change.
+	if (hb_change_detect > 0) {
+		hb_change_detect--;
+		if (!current_linear_temp_change && denise_get_hbstate(false) && currprefs.cs_hvcsync < HVSYNC_SYNCPOS) {
+			current_linear_temp_change = 3;
+			hb_change_detect = -1;
+		}
 	}
 
 	bool framesync = false;
@@ -7761,9 +7798,9 @@ static int REGPARAM2 custom_wput_1(uaecptr addr, uae_u32 value, int noget)
 			int reg = addr & 0x1fe;
 			uae_u32 v = value;
 			if (aga_mode) {
-				custom_wput_dma64(reg, NULL, v, c);
+				custom_wput_dma64(reg, 0, v, c);
 			} else {
-				write_drga(reg, NULL, v);
+				write_drga(reg, 0, v);
 			}
 		}
 	}
@@ -9986,7 +10023,7 @@ static void handle_dmal(void)
 		if (agnus_dmal_shifter & (DMAL_DSK0 | DMAL_DSK1 | DMAL_DSK2)) {
 			for (int nr = 0; nr < 3; nr++) {
 				if (agnus_dmal_shifter & (DMAL_DSK0 << nr)) {
-					uaecptr *pt = disk_getpt();
+					uaecptr *pt = disk_getpt(true);
 					// second bit is read/write
 					rga = write_rga_alloc(RGA_SLOT_IN, CYCLE_DISK, paula_dmal_2nd_bit ? 0x26 : 0x08, pt, agnus_dmal_alloc);
 					rga->dskdat = (paula_dmal_2nd_bit ? 0x100 : 0) | nr;
@@ -10319,10 +10356,11 @@ static void check_vsyncs_fast(void)
 			count_hsyncs(hsstrt, hsstop);
 		}
 	} else {
-		agnus_hsync_start = get_cck_cycles() + 0x18;
+		agnus_hsync_start = get_cck_cycles() + 18;
+		agnus_hsstrt_cck = agnus_hsync_start;
 		count_hsyncs(18, 35);
 	}
-	agnus_hsstrt_cck = get_cck_cycles();
+	agnus_phblank_start_tmp = get_cck_cycles() + hbstrt_cck;
 	hsync_ccks = maxhpos_short;
 	if (programmed_register_accessed_v && programmed_register_accessed_h) {
 		if (hcenter < maxhpos) {
@@ -11190,7 +11228,7 @@ static void do_imm_dmal(void)
 				dmal_emu_audio(&r, nr);
 				*pt += 2;
 				if (dmalbits & 1) {
-					*pt = audio_getloadpt(nr);
+					*pt = audio_getloadpt(nr, false);
 				}
 			}
 		}
@@ -11203,7 +11241,7 @@ static void do_imm_dmal(void)
 			if (dmalbits & 2) {
 				int w = (dmalbits & 1) != 0;
 				struct rgabuf r = { 0 };
-				uaecptr *pt = disk_getpt();
+				uaecptr *pt = disk_getpt(false);
 				r.pv = *pt;
 				if (dmal_emu_disk(&r, nr, w, true)) {
 					*pt += 2;
@@ -11961,7 +11999,6 @@ static void check_hsyncs_programmed(void)
 		agnus_phblank_start = agnus_phblank_start_tmp;
 		if (!agnus_vb_active) {
 			int len = get_cck_cycles_sub(agnus_phblank_end, agnus_phblank_start);
-			current_linear_hs_hb_dist = get_cck_cycles_sub(agnus_phblank_end, agnus_hsstrt_cck);
 			if (hblen_display_tmp > 0 && hblen_display_tmp == len) {
 				hblen_cnt++;
 				if (hblen_cnt > maxvpos / 8) {
@@ -12274,7 +12311,7 @@ static void handle_rga_out(void)
 				pt += 2;
 			}
 			if (r->auddat & 0x100) {
-				pt = audio_getloadpt(num);
+				pt = audio_getloadpt(num, true);
 			}
 			*r->p = pt;
 			r->pv = pt;
