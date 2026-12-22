@@ -133,6 +133,20 @@
   </PropertyGroup>
 
   <!--
+    WinUAE hands data between threads through volatile variables. For x86 and
+    x64 MSVC defaults to /volatile:ms, where a volatile read is an acquire and
+    a volatile write a release. For ARM64 it defaults to /volatile:iso, which
+    orders nothing, and the CPU does reorder: a thread can see a new queue
+    index but the old queue entry (rga_queue in drawing.cpp). Use the x64
+    semantics on ARM64 as well.
+  -->
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'winuae_msvc' and '$(Platform)' == 'ARM64'">
+    <ClCompile>
+      <AdditionalOptions>/volatile:ms %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <!--
     Optional ARM64 libraries built by deps-build\build-deps.ps1: when one is
     present, link it and define ARM64_WITH_*, which keeps od-win32\sysconfig.h
     from disabling the feature on ARM64.
