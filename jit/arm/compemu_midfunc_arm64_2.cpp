@@ -30,6 +30,7 @@
  *  	File is included by compemu_support.cpp
  *
  */
+// Modified 2026 by Drazen Hudoletnjak: EXT.W of a constant, DIVU.L/DIVS.L remainder register on division by zero
 
 const uae_u32 ARM_CCR_MAP[] = { 0, ARM_C_FLAG, // 1 C
                                 ARM_V_FLAG, // 2 V
@@ -3499,7 +3500,7 @@ MIDFUNC(3,jnf_DIVLU32,(RW4 d, RR4 s1, W4 rem))
 {
 	s1 = readreg(s1);
 	d = rmw(d);
-	rem = writereg(rem);
+	rem = rmw(rem); // unchanged if s1 is 0
 
 	CBNZ_wi(s1, 4);     // src is not 0
 
@@ -3528,7 +3529,7 @@ MIDFUNC(3,jff_DIVLU32,(RW4 d, RR4 s1, W4 rem))
 {
 	s1 = readreg(s1);
 	d = rmw(d);
-	rem = writereg(rem);
+	rem = rmw(rem); // unchanged if s1 is 0
 
 	CBNZ_wi(s1, 4);     // src is not 0
 
@@ -3561,7 +3562,7 @@ MIDFUNC(3,jnf_DIVLS32,(RW4 d, RR4 s1, W4 rem))
 {
 	s1 = readreg(s1);
 	d = rmw(d);
-	rem = writereg(rem);
+	rem = rmw(rem); // unchanged if s1 is 0
 
 	CBNZ_wi(s1, 4);     // src is not 0
 
@@ -3595,7 +3596,7 @@ MIDFUNC(3,jff_DIVLS32,(RW4 d, RR4 s1, W4 rem))
 {
 	s1 = readreg(s1);
 	d = rmw(d);
-	rem = writereg(rem);
+	rem = rmw(rem); // unchanged if s1 is 0
 
 	CBNZ_wi(s1, 4);     // src is not 0
 
@@ -3962,7 +3963,7 @@ MIDFUNC(1,jff_EXT_w,(RW4 d))
 {
 	if (isconst(d)) {
 		uae_u8 tmp = (uae_u8)live.state[d].val;
-		d = writereg(d);
+		d = rmw(d); // upper word is kept
 		SIGNED8_IMM_2_REG(REG_WORK1, tmp);
 	} else {
 		d = rmw(d);

@@ -28,6 +28,7 @@
  *       to additional_mem + ADDITIONAL_MEMSIZE + BARRIER) is allocated in lower
  *       32 bit address space. See alloc_AmigaMem() in generic_mem.cpp.
  */
+// Modified 2026 by Drazen Hudoletnjak: write back registers and PC before an exception
 
 #include "flags_arm.h"
 #include <cmath>
@@ -473,7 +474,9 @@ STATIC_INLINE void compemu_raw_jcc_l_oponly(int cc)
 	// emit of target into last branch will be done by caller
 }
 
-STATIC_INLINE void compemu_raw_handle_except(IM32 cycles)
+static void flush(int save_regs);
+
+STATIC_INLINE void compemu_raw_handle_except(IM32 cycles, uae_u32 instruction_pc)
 {
 	uae_u32* branchadd;
 
@@ -483,6 +486,19 @@ STATIC_INLINE void compemu_raw_handle_except(IM32 cycles)
 	LDR_wXi(REG_WORK1, R_REGSTRUCT, idx);
 	branchadd = (uae_u32*)get_target();
 	CBZ_wi(REG_WORK1, 0);  // no exception, jump to next instruction
+
+	// The exception handler needs all 68k registers in memory and the PC of
+	// the next instruction. This code only runs if there is an exception, so
+	// the register state for the following instructions must not change.
+	bigstate saved_live = live;
+	uae_u8* saved_comp_pc_p = comp_pc_p;
+	uae_u32 saved_pc_offset = m68k_pc_offset;
+	flush(1);
+	compemu_raw_set_pc_i((uintptr)comp_pc_p); // also sets regs.instruction_pc
+	compemu_raw_mov_l_mi((uintptr)&regs.instruction_pc, instruction_pc);
+	live = saved_live;
+	comp_pc_p = saved_comp_pc_p;
+	m68k_pc_offset = saved_pc_offset;
 
 	LOAD_U32(REG_PAR1, cycles);
 	uae_u32* branchadd2 = (uae_u32*)get_target();

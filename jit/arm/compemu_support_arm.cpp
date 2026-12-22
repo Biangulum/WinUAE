@@ -28,6 +28,7 @@
  * along with ARAnyM; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
+// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, complete state for exceptions (ARM64)
 #include "sysdeps.h"
 
 #include <math.h>
@@ -298,6 +299,9 @@ op_properties prop[65536];
 
 bool may_raise_exception = false;
 static bool flags_carry_inverted = false;
+/* Condition codes that later instructions need and that the instruction being
+ * compiled does not set. dont_care_flags() must not discard them. */
+static uae_u32 untouched_live_flags = 0;
 static bool disasm_this = false;
 
 static inline bool is_const_jump(uae_u32 opcode)
@@ -4265,7 +4269,10 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
                     }
                     was_comp = 1;
 
+                    /* BTST, BCHG, BCLR and BSET only set Z */
+                    untouched_live_flags = liveflags[i + 1] & ~prop[opcode].set_flags & FLAG_CZNV;
                     comptbl[opcode](opcode);
+                    untouched_live_flags = 0;
                     freescratch();
                     if (!(liveflags[i + 1] & FLAG_CZNV)) {
                         /* We can forget about flags */
@@ -4302,7 +4309,12 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
 #if defined(USE_DATA_BUFFER)
                     data_check_end(8, 64);
 #endif
+#if defined(CPU_AARCH64)
+                    compemu_raw_handle_except(scaled_cycles(totcycles),
+                        start_pc + (uae_u32)((uae_u8*)pc_hist[i].location - start_pc_p));
+#else
                     compemu_raw_handle_except(scaled_cycles(totcycles));
+#endif
                     may_raise_exception = false;
                 }
             }

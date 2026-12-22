@@ -30,6 +30,7 @@
  *  	File is included by compemu_support.cpp
  *
  */
+// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions
 
 /********************************************************************
  * CPU functions exposed to gencomp. Both CREATE and EMIT time      *
@@ -152,6 +153,8 @@ MENDFUNC(0,live_flags,(void))
 
 MIDFUNC(0,dont_care_flags,(void))
 {
+	if (untouched_live_flags)
+		return;
 	live.flags_are_important = 0;
 }
 MENDFUNC(0,dont_care_flags,(void))

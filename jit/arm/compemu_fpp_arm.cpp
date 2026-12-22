@@ -7,6 +7,7 @@
   * Adapted for JIT compilation (c) Bernd Meyer, 2000
   * Modified 2005 Peter Keunecke
  */
+// Modified 2026 by Drazen Hudoletnjak: FMOVECR 10^8, untranslated operations with (An)+ and -(An)
 
 #include <cmath>
 
@@ -460,7 +461,28 @@ static uae_u32 dhex_1e32[]  ={0xB5056E17, 0x4693B8B5};
 static uae_u32 dhex_1e64[]  ={0xE93FF9F5, 0x4D384F03};
 static uae_u32 dhex_1e128[] ={0xF9301D32, 0x5A827748};
 static uae_u32 dhex_1e256[] ={0x7F73BF3C, 0x75154FDD};
-static double fp_1e8;
+static double fp_1e8 = 1.0e8;
+
+/* FPU operations that comp_fpp_opp() translates. All others must be rejected
+ * before comp_fp_get(), which already updates An for (An)+ and -(An): the
+ * interpreter would update An again. */
+static bool comp_fp_op_translated (int opmode)
+{
+	switch (opmode) {
+		case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x06:
+		case 0x08: case 0x09: case 0x0a: case 0x0c: case 0x0d: case 0x0e:
+		case 0x0f: case 0x10: case 0x11: case 0x12: case 0x14: case 0x15:
+		case 0x16: case 0x18: case 0x19: case 0x1a: case 0x1c: case 0x1d:
+		case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
+		case 0x27: case 0x28: case 0x38: case 0x3a: case 0x40: case 0x41:
+		case 0x44: case 0x45: case 0x58: case 0x5a: case 0x5c: case 0x5e:
+		case 0x60: case 0x62: case 0x63: case 0x64: case 0x66: case 0x67:
+		case 0x68: case 0x6c:
+			return true;
+		default:
+			return false;
+	}
+}
 
 void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
 {
@@ -753,7 +775,7 @@ void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
 			  sreg = FS1;
 		  else /* one operand only, thus we can load the argument into dreg */
 			  sreg = dreg;
-		  if(opmode >= 0x30 && opmode <= 0x37) {
+		  if(!comp_fp_op_translated (opmode)) {
 				// get out early for unsupported ops
 			  FAIL (1);
 			  return;

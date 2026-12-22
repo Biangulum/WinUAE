@@ -7,6 +7,7 @@
 * Modified 2005 Peter Keunecke
 * 68040+ exceptions and more by Toni Wilen
 */
+// Modified 2026 by Drazen Hudoletnjak: +0 and infinity from extended precision with /fp:fast and JIT FPU
 
 #define __USE_ISOC9X  /* We might be able to pick up a NaN */
 
@@ -424,13 +425,15 @@ static void fp_to_exten(fpdata *fpd, uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
 	} else {
 		double frac;
 		if ((wrd1 & 0x7fff0000) == 0 && wrd2 == 0 && wrd3 == 0) {
-			fpd->fp = (wrd1 & 0x80000000) ? -0.0 : +0.0;
+			// Built from bits: with /fp:fast the compiler treats -0.0 and +0.0
+			// as equal and INFINITY as 1e300.
+			fp_to_double(fpd, wrd1 & 0x80000000, 0);
 			return;
 		}
 		if ((wrd1 & 0x7fff0000) == 0x7fff0000) {
 			// infinity if the fraction (without the explicit integer bit) is zero, else NaN
 			if ((wrd2 & 0x7fffffff) == 0 && wrd3 == 0) {
-				fpd->fp = copysign(INFINITY, (wrd1 & 0x80000000) ? -1.0 : 1.0);
+				fp_to_double(fpd, (wrd1 & 0x80000000) | 0x7ff00000, 0);
 			} else {
 				fpd->fp = copysign(NAN, (wrd1 & 0x80000000) ? -1.0 : 1.0);
 			}
