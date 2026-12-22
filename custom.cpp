@@ -142,6 +142,9 @@ static struct scandoubled_data scandb[MAX_SCANDOUBLED_LINES + 1];
 static evt_t blitter_dma_change_cycle, copper_dma_change_cycle, sprite_dma_change_cycle_on, sprite_dma_change_cycle_off;
 static bool copper_dma_change_cycle_pending;
 
+static int fast_rga_queue_index;
+static struct fast_rga_queue fast_rga_queue_data[MAX_FAST_RGA_QUEUE_ITEMS];
+
 static void pipelined_custom_write(evfunc2 func, uae_u16 v, uae_u16 cck)
 {
 	if (!cck || isrestore()) {
@@ -263,6 +266,8 @@ static bool graphicsbuffer_retry;
 static int cia_hsync;
 static int nosignal_cnt, nosignal_status;
 static bool nosignal_trigger;
+static bool nosignal_first;
+static int nosignal_trigger_warned;
 static bool syncs_stopped;
 int display_reset;
 static bool initial_frame;
@@ -1190,28 +1195,28 @@ static void set_chipset_mode(bool imm)
 		}
 	}
 	if (imm || bplcon0 != bplcon0_saved) {
-		denise_update_reg_queue(0x100, bplcon0, rga_denise_cycle_line);
+		denise_update_reg_queue(0x100, bplcon0, NULL, 0);
 	}
 	if (imm || bplcon1 != bplcon1_saved) {
-		denise_update_reg_queue(0x102, bplcon1, rga_denise_cycle_line);
+		denise_update_reg_queue(0x102, bplcon1, NULL, 0);
 	}
 	if (imm || bplcon2 != bplcon2_saved) {
-		denise_update_reg_queue(0x104, bplcon2, rga_denise_cycle_line);
+		denise_update_reg_queue(0x104, bplcon2, NULL, 0);
 	}
 	if (imm || bplcon3 != bplcon3_saved) {
-		denise_update_reg_queue(0x106, bplcon3, rga_denise_cycle_line);
+		denise_update_reg_queue(0x106, bplcon3, NULL, 0);
 	}
 	if (imm || bplcon4 != bplcon4_saved) {
-		denise_update_reg_queue(0x10c, bplcon4, rga_denise_cycle_line);
+		denise_update_reg_queue(0x10c, bplcon4, NULL, 0);
 	}
 	if (imm) {
-		denise_update_reg_queue(0x8e, diwstrt, rga_denise_cycle_line);
+		denise_update_reg_queue(0x8e, diwstrt, NULL, 0);
 		if (diwhigh_written) {
-			denise_update_reg_queue(0x1e4, diwhigh, rga_denise_cycle_line);
+			denise_update_reg_queue(0x1e4, diwhigh, NULL, 0);
 		}
 	}
 	if (imm || fmode != fmode_saved) {
-		denise_update_reg_queue(0x1fc, fmode, rga_denise_cycle_line);
+		denise_update_reg_queue(0x1fc, fmode, NULL, 0);
 		setup_fmodes(bplcon0);
 		setup_fmodes_delayed(fmode);
 	}
@@ -4871,15 +4876,22 @@ static bool framewait(void)
 		evt_t tnow = read_processor_time();
 		idletime += tnow - start;
 		curr_time = tnow;
+		// Keep small host scheduling overruns from accumulating into clock drift.
+		// Use the same discontinuity threshold as rpt_vsync.
+		frame_time_t adjust = 0;
+		if (currprefs.cpu_memory_cycle_exact && !currprefs.cpu_thread && !currprefs.turbo_emulation &&
+			curr_time > vsyncwaittime && curr_time - vsyncwaittime < syncbase) {
+			adjust = curr_time - vsyncwaittime;
+		}
 		vsyncmintime = curr_time;
-		vsyncmaxtime = vsyncwaittime = curr_time + vstb;
+		vsyncmaxtime = vsyncwaittime = curr_time + vstb - adjust;
 		if (frame_rendered) {
 			show_screen(0, 0);
 			t += read_processor_time() - curr_time;
 		}
 		t += frameskipt_avg;
 
-		vsynctimeperline = (vstb - t) / FRAMEWAIT_SPLIT;
+		vsynctimeperline = (vstb - t - adjust) / FRAMEWAIT_SPLIT;
 		if (vsynctimeperline < 1) {
 			vsynctimeperline = 1;
 		} else if (vsynctimeperline > vstb / FRAMEWAIT_SPLIT) {
@@ -5175,7 +5187,8 @@ static void vsync_check_vsyncmode(void)
 	}
 
 	// if no sync condition, wait until sync is back before recalculating display
-	if (!nosignal_cnt && !nosignal_trigger) {
+	if ((!nosignal_cnt && !nosignal_trigger) || ((nosignal_cnt || nosignal_trigger) && nosignal_first)) {
+		nosignal_first = false;
 		if (framesync) {
 			compute_framesync();
 			devices_syncchange();
@@ -5325,16 +5338,17 @@ static void handle_nosignal(void)
 	if (nosignal_trigger) {
 		struct amigadisplay *ad = &adisplays[0];
 		nosignal_trigger = false;
+		nosignal_first = true;
 		resetfulllinestate();
 		if (!nosignal_cnt) {
 			denise_clearbuffers();
 			vsync_lines = maxvpos + lof_store;
-			agnus_vsync_start = get_cck_cycles();
 			linear_vpos_prev[2] = vsync_lines;
 			linear_vpos_prev[1] = vsync_lines;
 			linear_vpos_prev[0] = vsync_lines;
 			check_display_mode_change();
 			vsync_check_vsyncmode();
+			nosignal_first = false;
 		}
 		if (!ad->specialmonitoron) {
 			if (currprefs.gfx_monitorblankdelay > 0) {
@@ -5353,14 +5367,22 @@ static void handle_nosignal(void)
 
 static void check_no_signal(void)
 {
+	bool nosignal = false;
+
 	vsync_active_count += agnus_vsync;
 	vsyncp_active_count += agnus_pvsync;
 	// too long vertical sync
 	if (!beamcon0_has_vsync && vsync_active_count > 80) {
-		nosignal_trigger = true;
+		nosignal = true;
+		if (!nosignal_trigger_warned) {
+			write_log("No signal: Too long VSYNC\n");
+		}
 	}
 	if (beamcon0_has_vsync && vsyncp_active_count > 80) {
-		nosignal_trigger = true;
+		nosignal = true;
+		if (!nosignal_trigger_warned) {
+			write_log("No signal: Too long programmed VSYNC\n");
+		}
 	}
 
 	if (!nosignal_trigger) {
@@ -5369,38 +5391,66 @@ static void check_no_signal(void)
 		evt_t cck = get_cck_cycles();
 
 		if (issyncstopped(bplcon0)) {
-			nosignal_trigger = true;
+			nosignal = true;
+			if (!nosignal_trigger_warned) {
+				write_log("No signal: ERSY without genlock\n");
+			}
 		}
 		// Missing vsync
 		if (cck > agnus_vsync_start + 256 * 1000) {
-			nosignal_trigger = true;
+			nosignal = true;
+			if (!nosignal_trigger_warned) {
+				write_log("No signal: No VSYNC\n");
+			}
 		}
 		// Missing hsync
 		if (cck > agnus_hsync_start + 400) {
-			nosignal_trigger = true;
+			nosignal = true;
+			if (!nosignal_trigger_warned) {
+				write_log("No signal: No HSYNC\n");
+			}
 		}
 		// Inverted CSYNC
 		if ((beamcon0 & BEAMCON0_CSYTRUE) && (currprefs.cs_hvcsync == HVSYNC_CSYNC || currprefs.cs_hvcsync == HVSYNC_CSYNC_SYNC)) {
-			nosignal_trigger = true;
+			nosignal = true;
+			if (!nosignal_trigger_warned) {
+				write_log("No signal: inverted CSYNC\n");
+			}
 		}
 		// BLANKEN set: horizontal blanking is merged with CSYNC
 		if ((beamcon0 & BEAMCON0_BLANKEN) && (currprefs.cs_hvcsync == HVSYNC_CSYNC || currprefs.cs_hvcsync == HVSYNC_CSYNC_SYNC)) {
-			nosignal_trigger = true;
+			nosignal = true;
+			if (!nosignal_trigger_warned) {
+				write_log("No signal: CSYNC + BLANKEN\n");
+			}
 		}
 		if ((beamcon0 & BEAMCON0_CSCBEN) && (currprefs.cs_hvcsync == HVSYNC_HVSYNC || currprefs.cs_hvcsync == HVSYNC_HVSYNC_SYNC)) {
-			nosignal_trigger = true;
+			nosignal = true;
+			if (!nosignal_trigger_warned) {
+				write_log("No signal: CSCBEN\n");
+			}
 		}
 		if (beamcon0 & BEAMCON0_VARBEAMEN) {
 			// CSY output is invalid (no vsync part included) if HTOTAL is too small + hardwired CSYNC.
 			int csyh = (beamcon0 & 0x20) ? 0x8c : 0x8d;
 			if (htotal < csyh && !(beamcon0 & BEAMCON0_VARCSYEN) && (currprefs.cs_hvcsync == HVSYNC_CSYNC || currprefs.cs_hvcsync == HVSYNC_CSYNC_SYNC)) {
-				nosignal_trigger = true;
+				nosignal = true;
+				if (!nosignal_trigger_warned) {
+					write_log("No signal: Out of range CSYNC (%d)\n", htotal);
+				}
 			}
 		}
+	}
 
-		if (nosignal_trigger && !nosignal_cnt) {
-			handle_nosignal();
-		}
+	if (nosignal && !nosignal_trigger_warned) {
+		nosignal_trigger_warned = 50;
+	}
+	if (nosignal) {
+		nosignal_trigger = true;
+	}
+
+	if (nosignal_trigger && !nosignal_cnt) {
+		handle_nosignal();
 	}
 
 }
@@ -5456,6 +5506,9 @@ static void vsync_handler_post(void)
 
 	if (bogusframe > 0) {
 		bogusframe--;
+	}
+	if (nosignal_trigger_warned > 0) {
+		nosignal_trigger_warned--;
 	}
 
 	config_check_vsync();
@@ -6838,6 +6891,7 @@ void custom_reset(bool hardreset, bool keyboardreset)
 	vsync_active_count = 0;
 	vsyncp_active_count = 0;
 	hsync_change_count = 0;
+	fast_rga_queue_index = 0;
 
 	agnus_hpos = 0;
 	agnus_hpos_prev = 0;
@@ -7780,18 +7834,26 @@ static int REGPARAM2 custom_wput_1(uaecptr addr, uae_u32 value, int noget)
 	if (!(noget & 0x8000) && (c & 2)) {
 		if (!currprefs.cpu_memory_cycle_exact || custom_fastmode > 0) {
 			if (aga_mode && (c & 0x30)) {
-				 uae_u64 v = wordto64convert((c & 0x10) ? fetchmode_fmode_bpl : fetchmode_fmode_spr, value);
-				// fast CPU RGA pipeline, allow multiple register writes per CCK
-				if (!denise_update_reg64_queued(addr, v, rga_denise_cycle_line)) {
-					// if full: direct write
-					denise_update_reg64_queue(addr, v, rga_denise_cycle_line);
+				uae_u64 v = wordto64convert((c & 0x10) ? fetchmode_fmode_bpl : fetchmode_fmode_spr, value);
+				if (fast_rga_queue_index < MAX_FAST_RGA_QUEUE_ITEMS) {
+					struct fast_rga_queue *q = &fast_rga_queue_data[fast_rga_queue_index++];
+					q->reg = addr;
+					q->v64 = v;
+					q->is64 = true;
+				} else {
+					denise_update_reg64_queue(addr, v, fast_rga_queue_data, fast_rga_queue_index);
+					fast_rga_queue_index = 0;
 				}
 			} else {
 				uae_u16 v = (uae_u16)value;
-				// fast CPU RGA pipeline, allow multiple register writes per CCK
-				if (!denise_update_reg_queued(addr, v, rga_denise_cycle_line)) {
-					// if full: direct write
-					denise_update_reg_queue(addr, v, rga_denise_cycle_line);
+				if (fast_rga_queue_index < MAX_FAST_RGA_QUEUE_ITEMS) {
+					struct fast_rga_queue *q = &fast_rga_queue_data[fast_rga_queue_index++];
+					q->reg = addr;
+					q->v = v;
+					q->is64 = false;
+				} else {
+					denise_update_reg_queue(addr, v, fast_rga_queue_data, fast_rga_queue_index);
+					fast_rga_queue_index = 0;
 				}
 			}
 		} else {
@@ -8084,22 +8146,22 @@ uae_u8 *restore_custom(uae_u8 *src)
 
 	bitplane_dma_change(dmacon);
 	calcvdiw();
-	denise_update_reg_queue(0x100, bplcon0, rga_denise_cycle_line);
-	denise_update_reg_queue(0x102, bplcon1, rga_denise_cycle_line);
-	denise_update_reg_queue(0x104, bplcon2, rga_denise_cycle_line);
-	denise_update_reg_queue(0x106, bplcon3, rga_denise_cycle_line);
-	denise_update_reg_queue(0x10c, bplcon4, rga_denise_cycle_line);
-	denise_update_reg_queue(0x1e4, diwhigh, rga_denise_cycle_line);
-	denise_update_reg_queue(0x08e, diwstrt, rga_denise_cycle_line);
-	denise_update_reg_queue(0x090, diwstop, rga_denise_cycle_line);
+	denise_update_reg_queue(0x100, bplcon0, NULL, 0);
+	denise_update_reg_queue(0x102, bplcon1, NULL, 0);
+	denise_update_reg_queue(0x104, bplcon2, NULL, 0);
+	denise_update_reg_queue(0x106, bplcon3, NULL, 0);
+	denise_update_reg_queue(0x10c, bplcon4, NULL, 0);
+	denise_update_reg_queue(0x1e4, diwhigh, NULL, 0);
+	denise_update_reg_queue(0x08e, diwstrt, NULL, 0);
+	denise_update_reg_queue(0x090, diwstop, NULL, 0);
 	if (diwhigh_written) {
-		denise_update_reg_queue(0x1e4, diwhigh, rga_denise_cycle_line);
+		denise_update_reg_queue(0x1e4, diwhigh, NULL, 0);
 	}
-	denise_update_reg_queue(0x1fc, fmode, rga_denise_cycle_line);
-	denise_update_reg_queue(0x098, clxcon, rga_denise_cycle_line);
-	denise_update_reg_queue(0x10e, clxcon2, rga_denise_cycle_line);
-	denise_update_reg_queue(0x1c4, hbstrt, rga_denise_cycle_line);
-	denise_update_reg_queue(0x1c6, hbstop, rga_denise_cycle_line);
+	denise_update_reg_queue(0x1fc, fmode, NULL, 0);
+	denise_update_reg_queue(0x098, clxcon, NULL, 0);
+	denise_update_reg_queue(0x10e, clxcon2, NULL, 0);
+	denise_update_reg_queue(0x1c4, hbstrt, NULL, 0);
+	denise_update_reg_queue(0x1c6, hbstop, NULL, 0);
 	draw_denise_line_queue_flush();
 	docols(&denise_colors);
 	docols(&agnus_colors);
@@ -10562,6 +10624,10 @@ static void next_denise_rga(void)
 		rga->line++;
 	}
 #endif
+	if (fast_rga_queue_index > 0) {
+		denise_update_reg_queue(0xffff, 0, fast_rga_queue_data, fast_rga_queue_index);
+		fast_rga_queue_index = 0;
+	}
 	rga_denise_cycle_line++;
 }
 
@@ -10576,6 +10642,9 @@ static void decide_line_end(void)
 		hsync_change_count++;
 		if (hsync_change_count > 20) {
 			nosignal_trigger = true;
+			if (!nosignal_trigger_warned) {
+				write_log("No signal: Unstable HSYNC\n");
+			}
 		}
 	}
 	hautoscale_check();
@@ -10888,9 +10957,11 @@ static bool checkprevfieldlinestateequal(void)
 			ret = true;
 		} else if (type == LINETYPE_BORDER) {
 			if (1) {
-				bool brdblank = (bplcon0 & 1) && (bplcon3 & 0x20);
 				uae_u32 c = aga_mode ? agnus_colors.color_regs_aga[0] : agnus_colors.color_regs_ecs[0];
-				if (!always && c == l->color0 && brdblank == l->brdblank) {
+				bool brdblank = (bplcon0 & 1) && (bplcon3 & 0x20);
+				bool brdblank_same = brdblank == l->brdblank;
+				bool color0_same = c == l->color0;
+				if (!always && color0_same && brdblank_same) {
 					ret = true;
 				} else if (always || currprefs.cs_optimizations == DISPLAY_OPTIMIZATIONS_FULL) {
 					storelinestate();
@@ -10899,6 +10970,9 @@ static bool checkprevfieldlinestateequal(void)
 						if (scandb[lvpos].scandoubled_blank[lof_display]) {
 							draw_blank_fast(lvpos);
 						}
+					}
+					if (!brdblank_same || !color0_same) {
+						ret = false;
 					}
 				}
 			}
@@ -10979,12 +11053,16 @@ static void do_draw_line(void)
 
 	start_draw_denise();
 
-	if (custom_fastmode_exit > 0) {
+	if (custom_fastmode_exit == 1) {
 		custom_fastmode_exit = 0;
 		quick_denise_rga_queue(rga_denise_cycle_line, rga_denise_cycle_start, rga_denise_cycle);
 		next_denise_rga();
 		decide_line_end();
 		return;
+	}
+	if (custom_fastmode_exit == 2) {
+		decide_line_end();
+		custom_fastmode_exit = 0;
 	}
 	if (custom_fastmode_exit < 0) {
 		custom_fastmode_exit = 0;
@@ -11499,13 +11577,13 @@ static void custom_trigger_start(void)
 		}
 	}
 
-	if (!eventtab[ev_sync].active) {
-		custom_fastmode = 0;
-	} else {
+	if (eventtab[ev_sync].active) {
 		if (!custom_disabled) {
 			add_vsync_linecnt();
 			check_vsyncs_fast();
 		}
+	} else {
+		custom_fastmode = 0;
 	}
 
 #if 0
@@ -12629,8 +12707,8 @@ static void sync_equalline_handler(void)
 		check_bpl_vdiw();
 		do_imm_dmal();
 	} else {
+		custom_fastmode_exit = custom_fastmode == 1 ? 2 : 1;
 		custom_fastmode = -1;
-		custom_fastmode_exit = 1;
 		str = quick_strobe();
 		denise_handle_quick_strobe_queue(str, display_hstart_fastmode, rga_denise_cycle);
 	}
@@ -12983,15 +13061,16 @@ void do_cycles_ce(int cycles)
 	extra_cycle = cycles;
 }
 
+// CPU time already charged but not yet advanced by a full chipset cycle.
+int ce020_cycle_remainder;
 void do_cycles_ce020(int cycles)
 {
 #if 0
 	evt_t cc;
 #endif
-	static int extra;
 
-	cycles += extra;
-	extra = 0;
+	cycles += ce020_cycle_remainder;
+	ce020_cycle_remainder = 0;
 	if (!cycles) {
 		return;
 	}
@@ -13002,7 +13081,7 @@ void do_cycles_ce020(int cycles)
 		do_cck(true);
 		cycles -= CYCLE_UNIT;
 	}
-	extra += cycles;
+	ce020_cycle_remainder += cycles;
 #if 0
 	if (cycles > 0) {
 		cc = get_cycles();

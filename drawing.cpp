@@ -111,6 +111,8 @@ struct denise_rga_queue
 	struct linestate *ls;
 	uae_u16 reg, val;
 	uae_u64 val64;
+	struct fast_rga_queue fast_rga_queue_data[MAX_FAST_RGA_QUEUE_ITEMS];
+	int fast_rga_queue_size;
 };
 
 static volatile uae_atomic rga_queue_read, rga_queue_write;
@@ -121,10 +123,10 @@ static struct denise_rga_queue *this_line;
 static volatile bool thread_debug_lock;
 static bool full_line_draw;
 
-static void denise_handle_quick_strobe(uae_u16 strobe, int offset, int vpos);
+static void denise_handle_quick_strobe(uae_u16 strobe, int offset);
 static void draw_denise_vsync(int);
-static void denise_update_reg(uae_u16 reg, uae_u16 v, uae_u32 linecnt);
-static void denise_update_reg64(uae_u16 reg, uae_u64 v, uae_u32 linecnt);
+static void denise_update_reg(uae_u16 reg, uae_u16 v, struct fast_rga_queue *q, int size);
+static void denise_update_reg64(uae_u16 reg, uae_u64 v, struct fast_rga_queue *q, int size);
 static void draw_denise_line(int gfx_ypos, nln_how how, uae_u32 linecnt, int startpos, int startcycle, int endcycle, int skip_start, int skip_end, int dtotal,
 	int calib_start, int calib_len, bool lol, int hdelay, bool blanked, uae_s8 borderline, bool finalseg, struct linestate *ls);
 
@@ -164,10 +166,10 @@ static void quick_denise_rga(uae_u32 linecnt, int startpos, int endpos)
 		if (rd->line == linecnt) {
 			if (rd->rga != 0x1fe && (rd->rga < 0x38 || rd->rga >= 0x40)) {
 				if ((rd->rga >= 0x110 && rd->rga < 0x120) || (rd->rga >= 0x140 && rd->rga < 0x140 + 8 * 8 && (rd->rga & 4))) {
-					denise_update_reg64(rd->rga, rd->v64, linecnt);
+					denise_update_reg64(rd->rga, rd->v64, NULL, 0);
 					flush_sprite_writes();
 				} else {
-					denise_update_reg(rd->rga, rd->v, linecnt);
+					denise_update_reg(rd->rga, rd->v, NULL, 0);
 				}
 			}
 			if (rd->rga == 0x03e) {
@@ -220,17 +222,17 @@ static void read_denise_line_queue(void)
 	} else if (q->type == 3) {
 		quick_denise_rga(q->linecnt, q->startpos, q->endpos);
 	} else if (q->type == 4) {
-		denise_handle_quick_strobe(q->strobe, q->strobe_pos, q->vpos);
+		denise_handle_quick_strobe(q->strobe, q->strobe_pos);
 		next = true;
 		nolock = true;
 	} else if (q->type == 5) {
 		draw_denise_vsync(q->erase);
 		nolock = true;
 	} else if (q->type == 6) {
-		denise_update_reg(q->reg, q->val, q->linecnt);
+		denise_update_reg(q->reg, q->val, q->fast_rga_queue_data, q->fast_rga_queue_size);
 		nolock = true;
 	} else if (q->type == 7) {
-		denise_update_reg64(q->reg, q->val64, q->linecnt);
+		denise_update_reg64(q->reg, q->val64, q->fast_rga_queue_data, q->fast_rga_queue_size);
 		nolock = true;
 	} else if (q->type == 8) {
 		if (q->val) {
@@ -393,6 +395,8 @@ int visible_left_border, visible_right_border;
 /* Pixels outside of visible_start and visible_stop are always black */
 static int visible_left_start, visible_right_stop;
 static int visible_top_start, visible_bottom_stop;
+static int visible_width_tv_adjust;
+static int visible_height_tv_adjust;
 static bool exthblanken;
 static int exthblank;
 static bool syncdebug;
@@ -428,10 +432,6 @@ static bool aga_genlock_features_zdclken;
 static int doublescan2xx;
 
 uae_sem_t gui_sem;
-
-static std::atomic<int> rga_denise_fast_read, rga_denise_fast_write;
-#define DENISE_RGA_SLOT_FAST_TOTAL 1024
-static struct denise_rga rga_denise_fast[DENISE_RGA_SLOT_FAST_TOTAL];
 
 typedef void (*LINETOSRC_FUNC)(void);
 static LINETOSRC_FUNC lts;
@@ -670,10 +670,13 @@ bool isnativevidbuf(int monid)
 }
 
 struct blankline_state {
+	int horiz;
 	int ypos;
 	enum nln_how how;
+	int offset;
+	int len;
 };
-#define MAX_BLANKLINE_STATES 1000
+#define MAX_BLANKLINE_STATES 3000
 static int blankline_state_count;
 static struct blankline_state blanklines[MAX_BLANKLINE_STATES];
 
@@ -866,10 +869,29 @@ void check_custom_limits(void)
 	}
 
 	if (currprefs.gfx_overscanmode < OVERSCANMODE_OVERSCAN || fd->gfx_filter_blanking > 0) {
-		denise_vblank_extra_top[1] = denise_vblank_extra_top[0];
-		denise_vblank_extra_bottom[1] = denise_vblank_extra_bottom[0];
-		denise_hblank_extra_left[1] = denise_hblank_extra_left[0];
-		denise_hblank_extra_right[1] = denise_hblank_extra_right[0];
+
+		if (visible_width_tv_adjust > 0) {
+			int vshift = currprefs.gfx_vresolution;
+			if (doublescan == 1) {
+				vshift--;
+			}
+			if (vshift < 0) {
+				vshift = 0;
+			}
+			int yd = minfirstline - minfirstline_linear - 1;
+			denise_vblank_extra_top[1] = linear_vpos_vb_end + (visible_height_tv_adjust / 2) + yd;
+			denise_vblank_extra_bottom[1] = linear_vpos_vb_start -  (visible_height_tv_adjust / 2) + yd;
+		} else {
+			denise_vblank_extra_top[1] = denise_vblank_extra_top[0];
+			denise_vblank_extra_bottom[1] = denise_vblank_extra_bottom[0];
+		}
+		if (visible_height_tv_adjust > 0) {
+			denise_hblank_extra_left[1] = visible_left_border + (visible_width_tv_adjust / 1);
+			denise_hblank_extra_right[1] = visible_right_border - (visible_width_tv_adjust / 1);
+		} else {
+			denise_hblank_extra_left[1] = denise_hblank_extra_left[0];
+			denise_hblank_extra_right[1] = denise_hblank_extra_right[0];
+		}
 	}
 
 	//write_log("%d %d %d %d\n", denise_vblank_extra_top, denise_vblank_extra_bottom, visible_top_start, visible_bottom_stop);
@@ -902,7 +924,7 @@ void set_custom_limits (int w, int h, int dx, int dy)
 #endif
 
 	int wwadd = 0;
-	int hhadd = 0, hhadd2 = 0;
+	int hhadd = 0;
 	if (currprefs.gfx_overscanmode < OVERSCANMODE_OVERSCAN) {
 		int addw = (OVERSCANMODE_OVERSCAN - currprefs.gfx_overscanmode) * 8;
 		int addh = (OVERSCANMODE_OVERSCAN - currprefs.gfx_overscanmode) * 5;
@@ -911,7 +933,8 @@ void set_custom_limits (int w, int h, int dx, int dy)
 		}
 		wwadd = addw << hresolution;
 		hhadd = addh << currprefs.gfx_vresolution;
-		hhadd2 = hhadd + (1 << currprefs.gfx_vresolution);
+		visible_width_tv_adjust = wwadd;
+		visible_height_tv_adjust = hhadd;
 	}
 
 	int vshift = currprefs.gfx_vresolution;
@@ -935,6 +958,7 @@ void set_custom_limits (int w, int h, int dx, int dy)
 		if (dx <= 0 && currprefs.gfx_overscanmode >= OVERSCANMODE_BROADCAST) {
 			visible_right_stop += 2 << currprefs.gfx_resolution;
 		}
+		visible_width_tv_adjust = 0;
 	}
 
 	if (h <= 0 || dy < 0) {
@@ -946,6 +970,7 @@ void set_custom_limits (int w, int h, int dx, int dy)
 		visible_bottom_stop = startypos + dy + h;
 		visible_top_start += hhadd;
 		visible_bottom_stop -= hhadd;
+		visible_height_tv_adjust = 0;
 	}
 
 	check_custom_limits();
@@ -967,7 +992,7 @@ void store_custom_limits(int w, int h, int x, int y)
 #endif
 }
 
-int get_custom_limits(int *pw, int *ph, int *pdx, int *pdy, int *prealh, int *hres, int *vres)
+int get_custom_limits(int *pw, int *ph, int *pdx, int *pdy, int *prealh, int *hres, int *vres, int limit)
 {
 	static int interlace_count;
 	static int interlace_lof[2];
@@ -1113,37 +1138,37 @@ int get_custom_limits(int *pw, int *ph, int *pdx, int *pdy, int *prealh, int *hr
 	dy = xshift(dy, dbl2);
 	h = xshift(h, dbl1);
 
-	if (w == 0 || h == 0)
+	if (w == 0 || h == 0) {
 		return 0;
+	}
 
-#if 0
-	if (doublescan <= 0 && programmedmode != 1) {
-		if ((w >> currprefs.gfx_resolution) < MIN_DISPLAY_W) {
-			dx += (w - (MIN_DISPLAY_W << currprefs.gfx_resolution)) / 2;
-			w = MIN_DISPLAY_W << currprefs.gfx_resolution;
+	// limit autoscale modes minimum size to 33% of the original image size.
+	if (limit < 0) {
+		int minx = vidinfo->inbuffer->inwidth * 33 / 100;
+		int miny = vidinfo->inbuffer->inheight * 33 / 100;
+		if (h < miny) {
+			int m = miny - h;
+			minx = xshift(minx, *vres - *hres);
+			w += m * miny / minx;
+			dx -= (m / 2) * miny / minx;
+			h = miny;
 		}
-		if ((w >> currprefs.gfx_resolution) > MAX_DISPLAY_W) {
-			dx += (w - (MAX_DISPLAY_W << currprefs.gfx_resolution)) / 2;
-			w = MAX_DISPLAY_W << currprefs.gfx_resolution;
-		}
-		if (currprefs.gfx_overscanmode < OVERSCANMODE_EXTREME) {
-			if ((h >> dbl1) < MIN_DISPLAY_H) {
-				dy += (h - (MIN_DISPLAY_H << dbl1)) / 2;
-				h = MIN_DISPLAY_H << dbl1;
-			}
-			if ((h >> dbl1) > MAX_DISPLAY_H) {
-				dy += (h - (MAX_DISPLAY_H << dbl1)) / 2;
-				h = MAX_DISPLAY_H << dbl1;
-			}
+		if (w < minx) {
+			int m = minx - w;
+			miny = xshift(miny, *hres - *vres);
+			h += m * minx / miny;
+			dy -= (m / 2) * minx / miny;
+			w = minx;
 		}
 	}
-#endif
 
-	if (gclow == w && gcloh == h && gclox == dx && gcloy == dy)
+	if (gclow == w && gcloh == h && gclox == dx && gcloy == dy) {
 		return ret;
+	}
 
-	if (w <= 0 || h <= 0 || dx < 0 || dy < 0)
+	if (w <= 0 || h <= 0 || dx < 0 || dy < 0) {
 		return ret;
+	}
 	if (doublescan <= 0 && programmedmode != 1) {
 		if (dx >= vidinfo->inbuffer->inwidth)
 			return ret;
@@ -2053,66 +2078,62 @@ extern bool beamracer_debug;
 
 static bool specialmonitor_not_blanked(void)
 {
-	if (currprefs.monitoremu == MONITOREMU_A2024) {
-		return true;
-	}
-	return false;
+	return specialmonitor_a2024_active();
 }
 
-static void denise_flush_blanks(struct vidbuffer *vb, bool specialmonitor)
+static void blank_output_row(struct vidbuffer *vb, int y)
 {
-	if (specialmonitor_not_blanked() && specialmonitor) {
-		blankline_state_count = 0;
+	if (y < 0 || y >= vb->outheight) {
 		return;
 	}
+	uae_u8 *p = get_row(vb, y);
+	if (p == row_tmp8) {
+		return;
+	}
+	memset(p, DEBUG_TVOVERSCAN_V_GRAYSCALE, vb->outwidth * sizeof(uae_u32));
+}
+
+static void blank_output_row_edge(struct vidbuffer *vb, int y, int offset, int len)
+{
+	if (y < 0 || y >= vb->outheight) {
+		return;
+	}
+	uae_u8 *p = get_row(vb, y);
+	if (p == row_tmp8) {
+		return;
+	}
+	memset(p + offset, DEBUG_TVOVERSCAN_V_GRAYSCALE, len);
+}
+
+// Hidden lines are queued only when finish_drawing_frame() runs a video port
+// adapter; it blanks them after the adapter has read the frame.
+static bool denise_defer_blanks(void)
+{
+	return currprefs.monitoremu && currprefs.gfx_overscanmode < OVERSCANMODE_ULTRA;
+}
+
+static void denise_flush_blanks(struct vidbuffer *vb)
+{
+	// Blank the rows blankline() would have blanked: get_line() draws every
+	// line type at ypos (calculate_linetype() already placed upper and lower
+	// fields), and only nln_doubled also draws ypos + 1.
 	for (int i = 0; i < blankline_state_count; i++) {
 		struct blankline_state *bs = &blanklines[i];
-		switch (bs->how)
-		{
-			case nln_doubled:
-			{
-				uae_u8 *p = get_row(vb, bs->ypos);
-				if (p) {
-					uae_u8 *pe = p + vb->outwidth * sizeof(uae_u32);
-					memset(p, DEBUG_TVOVERSCAN_V_GRAYSCALE, pe - p);
-				}
-				if (bs->ypos + 1 < vb->outheight) {
-					p = get_row(vb, bs->ypos + 1);
-					uae_u8 *pe = p + vb->outwidth * sizeof(uae_u32);
-					memset(p, DEBUG_TVOVERSCAN_V_GRAYSCALE, pe - p);
-				}
+		if (bs->how == nln_none) {
+			continue;
+		}
+		if (bs->horiz) {
+			blank_output_row_edge(vb, bs->ypos, bs->offset, bs->len);
+			if (bs->how == nln_doubled) {
+				blank_output_row_edge(vb, bs->ypos + 1, bs->offset, bs->len);
 			}
-			break;
-			case nln_normal:
-			{
-				uae_u8 *p = get_row(vb, bs->ypos);
-				if (p) {
-					uae_u8 *pe = p + vb->outwidth * sizeof(uae_u32);
-					memset(p, DEBUG_TVOVERSCAN_V_GRAYSCALE, pe - p);
-				}
+		} else {
+			blank_output_row(vb, bs->ypos);
+			if (bs->how == nln_doubled) {
+				blank_output_row(vb, bs->ypos + 1);
 			}
-			break;
-			case nln_upper:
-			{
-				uae_u8 *p = get_row(vb, bs->ypos);
-				if (p) {
-					uae_u8 *pe = p + vb->outwidth * sizeof(uae_u32);
-					memset(p, DEBUG_TVOVERSCAN_V_GRAYSCALE, pe - p);
-				}
-			}
-			break;
-			case nln_lower:
-			{
-				if (bs->ypos + 1 < vb->outheight) {
-					uae_u8 *p = get_row(vb, bs->ypos + 1);
-					uae_u8 *pe = p + vb->outwidth * sizeof(uae_u32);
-					memset(p, DEBUG_TVOVERSCAN_V_GRAYSCALE, pe - p);
-				}
-			}
-			break;
 		}
 	}
-	blankline_state_count = 0;
 }
 
 static void setnativeposition(struct vidbuffer *vb, int monid)
@@ -2199,9 +2220,24 @@ static void finish_drawing_frame(bool drawlines)
 		} else {
 			m_out = vbout;
 		}
-		setspecialmonitorpos(m_out, currprefs.monitoremu_mon);
+		// Positions follow the source frame; a separate output monitor keeps its own size.
+		int m_out_width = m_out->outwidth;
+		int m_out_height = m_out->outheight;
+		setspecialmonitorpos(m_out, monid);
+		if (multimon) {
+			m_out->outwidth = m_out_width;
+			m_out->outheight = m_out_height;
+		}
 		if (locked && emulate_specialmonitors(m_in, m_out, false)) {
-			denise_flush_blanks(m_out, true);
+			if (!specialmonitor_not_blanked()) {
+				denise_flush_blanks(m_out);
+			}
+			if (multimon) {
+				// the native picture was copied before the adapter read it
+				vbout->outwidth = vbout->inwidth;
+				vbout->outheight = vbout->inheight;
+				denise_flush_blanks(vbout);
+			}
 			if (!m_in->hardwiredpositioning) {
 				setnativeposition(m_out, currprefs.monitoremu_mon);
 			}
@@ -2212,15 +2248,17 @@ static void finish_drawing_frame(bool drawlines)
 			}
 		} else {
 			need_genlock_data = false;
+			// Copy before compute_framesync(): it ends drawing and unlocks the output.
+			denise_flush_blanks(vbin);
+			vbcopy(vbout, vbin);
+			vbcopied = true;
 			if (admon->specialmonitoron) {
 				admon->specialmonitoron = false;
 				m_in->hardwiredpositioning = false;
 				compute_framesync();
 			}
-			denise_flush_blanks(vbin, false);
-			vbcopy(vbout, vbin);
-			vbcopied = true;
 		}
+		blankline_state_count = 0;
 		if (multimon && locked) {
 			unlockscr(m_out, -1, -1);
 			render_screen(m_out->monitor_id, 1, true);
@@ -3647,8 +3685,6 @@ void denise_reset(bool hard)
 	denise_cycle_half = 0;
 	denise_strlong = false;
 	denise_strlong_fast = false;
-	rga_denise_fast_read.store(0, std::memory_order_relaxed);
-	rga_denise_fast_write.store(0, std::memory_order_relaxed);
 	rga_queue_write = rga_queue_read = 0;
 	denise_lol_shift_enable = false;
 	denise_lol_shift_prev = 0;
@@ -4356,28 +4392,6 @@ static void expand_drga(struct denise_rga *rd)
 	}
 }
 
-static void flush_fast_rga(uae_u32 linecnt)
-{
-	// extract fast CPU RGA pipeline
-	for (;;) {
-		int rp = rga_denise_fast_read.load(std::memory_order_relaxed);
-		if (rga_denise_fast_write.load(std::memory_order_acquire) == rp) {
-			break;
-		}
-		struct denise_rga *rd = &rga_denise_fast[rp];
-		// Any RGA queued accesses must be processed first
-		if (linecnt <= rd->line) {
-			break;
-		}
-		expand_drga_early2x(rd);
-		expand_drga_early(rd);
-		expand_drga(rd);
-		rp++;
-		rp &= DENISE_RGA_SLOT_FAST_TOTAL - 1;
-		rga_denise_fast_read.store(rp, std::memory_order_release);
-	}
-}
-
 static void do_aga_unaligned0(void)
 {
 	if (aga_delayed_color_idx >= 0) {
@@ -4444,12 +4458,8 @@ static void do_ecs_unaligned1(void)
 }
 
 
-static void denise_update_rga(struct denise_rga *dr, int linecnt)
+static void denise_update_rga(struct denise_rga *dr)
 {
-	// makes sure fast queue is flushed first
-	if (rga_denise_fast_write != rga_denise_fast_read) {
-		flush_fast_rga(linecnt);
-	}
 	expand_drga_early2x(dr);
 	expand_drga_early(dr);
 	flush_sprite_writes();
@@ -4469,20 +4479,41 @@ static void denise_update_rga(struct denise_rga *dr, int linecnt)
 	check_lts_request();
 }
 
-static void denise_update_reg(uae_u16 reg, uae_u16 v, uae_u32 linecnt)
+static void denise_update_rga_multiple(struct fast_rga_queue *rgaq, int cnt)
+{
+	for (int i = 0; i < cnt; i++) {
+		struct fast_rga_queue *q = &rgaq[i];
+		struct denise_rga dr = { 0 };
+		dr.rga = q->reg;
+		if (q->is64) {
+			dr.v64 = q->v64;
+		} else {
+			dr.v = q->v;
+		}
+		denise_update_rga(&dr);
+	}
+}
+
+static void denise_update_reg(uae_u16 reg, uae_u16 v, struct fast_rga_queue *rgaq, int size)
 {
 	struct denise_rga dr = { 0 };
 	dr.rga = reg;
 	dr.v = v;
-	denise_update_rga(&dr, linecnt);
+	denise_update_rga_multiple(rgaq, size);
+	if (reg != 0xffff) {
+		denise_update_rga(&dr);
+	}
 }
 
-static void denise_update_reg64(uae_u16 reg, uae_u64 v, uae_u32 linecnt)
+static void denise_update_reg64(uae_u16 reg, uae_u64 v, struct fast_rga_queue *rgaq, int size)
 {
 	struct denise_rga dr = { 0 };
 	dr.rga = reg;
 	dr.v64 = v;
-	denise_update_rga(&dr, linecnt);
+	denise_update_rga_multiple(rgaq, size);
+	if (reg != 0xffff) {
+		denise_update_rga(&dr);
+	}
 }
 
 // AGA HAM
@@ -5411,7 +5442,7 @@ static void check_fast_hb(void)
 }
 
 // fix strobe position after fast mode
-static void denise_handle_quick_strobe(uae_u16 strobe, int offset, int vpos)
+static void denise_handle_quick_strobe(uae_u16 strobe, int offset)
 {
 	struct denise_rga rd = { 0 };
 	rd.rga = strobe;
@@ -5434,38 +5465,6 @@ static void denise_handle_quick_strobe(uae_u16 strobe, int offset, int vpos)
 	}
 }
 
-bool denise_update_reg_queued(uae_u16 reg, uae_u16 v, uae_u32 linecnt)
-{
-	int wp = rga_denise_fast_write.load(std::memory_order_relaxed);
-	if (((wp + 1) & (DENISE_RGA_SLOT_FAST_TOTAL - 1)) == rga_denise_fast_read.load(std::memory_order_acquire)) {
-		return false;
-	}
-	struct denise_rga *r = &rga_denise_fast[wp];
-	r->rga = reg;
-	r->v = v;
-	r->line = linecnt;
-	wp++;
-	wp &= DENISE_RGA_SLOT_FAST_TOTAL - 1;
-	rga_denise_fast_write.store(wp, std::memory_order_release);
-	return true;
-}
-
-bool denise_update_reg64_queued(uae_u16 reg, uae_u64 v, uae_u32 linecnt)
-{
-	int wp = rga_denise_fast_write.load(std::memory_order_relaxed);
-	if (((wp + 1) & (DENISE_RGA_SLOT_FAST_TOTAL - 1)) == rga_denise_fast_read.load(std::memory_order_acquire)) {
-		return false;
-	}
-	struct denise_rga *r = &rga_denise_fast[wp];
-	r->rga = reg;
-	r->v64 = v;
-	r->line = linecnt;
-	wp++;
-	wp &= DENISE_RGA_SLOT_FAST_TOTAL - 1;
-	rga_denise_fast_write.store(wp, std::memory_order_release);
-	return true;
-}
-
 static void do_denise_cck(int linecnt, int startpos, int i)
 {
 	int idxp = (i + startpos + 1) & DENISE_RGA_SLOT_MASK;
@@ -5476,10 +5475,6 @@ static void do_denise_cck(int linecnt, int startpos, int i)
 
 	denise_hcounter_new = denise_hcounter + 2;
 	denise_hcounter_new &= 511;
-
-	if (rga_denise_fast_write != rga_denise_fast_read) {
-		flush_fast_rga(linecnt);
-	}
 
 	struct denise_rga *rd;
 
@@ -6317,12 +6312,57 @@ static void denise_draw_update(void)
 	denise_max_odd_even = denise_odd_even;
 }
 
+static void blankline(void)
+{
+	if (xlinebuffer) {
+		memset(xlinebuffer_start, DEBUG_TVOVERSCAN_V_GRAYSCALE, xlinebuffer_end - xlinebuffer_start);
+		if (xlinebuffer2 && xlinebuffer != xlinebuffer2) {
+			memset(xlinebuffer2_start, DEBUG_TVOVERSCAN_V_GRAYSCALE, xlinebuffer2_end - xlinebuffer2_start);
+		}
+		if (xlinebuffer_genlock) {
+			memset(xlinebuffer_genlock_start, 0xff, xlinebuffer_genlock_end - xlinebuffer_genlock_start);
+		}
+	}
+}
+
+// Lines hidden by TV overscan are blanked after a video port adapter has
+// decoded the frame, so the adapter still sees their control data.
+// Returns true when the line was blanked immediately (no adapter active).
+static bool markblankline(int pos, enum nln_how how)
+{
+	if (!denise_defer_blanks()) {
+		blankline();
+		return true;
+	}
+	if (blankline_state_count >= MAX_BLANKLINE_STATES) {
+		return false;
+	}
+	struct blankline_state *bs = &blanklines[blankline_state_count++];
+	bs->ypos = pos;
+	bs->how = how;
+	bs->horiz = 0;
+	return false;
+}
+static bool markedgeblankline(int pos, enum nln_how how, int offset, int len)
+{
+	if (blankline_state_count >= MAX_BLANKLINE_STATES) {
+		return false;
+	}
+	struct blankline_state *bs = &blanklines[blankline_state_count++];
+	bs->ypos = pos;
+	bs->how = how;
+	bs->horiz = 1;
+	bs->offset = offset;
+	bs->len = len;
+	return false;
+}
+
 static uae_u32 *buf1t;
 static uae_u32 *buf2t;
 static uae_u32 *bufdt;
 static uae_u8 *bufg;
 
-static void edgeblanking(int hbstrt_offset, int hbstop_offset, int internal_pixel_start_cnt, bool strlong_seen, bool lol, int lol_shift_prev)
+static void edgeblanking(int gfx_ypos, enum nln_how how, int hbstrt_offset, int hbstop_offset, int internal_pixel_start_cnt, bool strlong_seen, bool lol, int lol_shift_prev)
 {
 	if (hbstrt_offset < 0 || hbstop_offset < 0) {
 		return;
@@ -6406,6 +6446,7 @@ static void edgeblanking(int hbstrt_offset, int hbstop_offset, int internal_pixe
 	if (specialmonitor_not_blanked() && adisplays[0].specialmonitoron) {
 		return;
 	}
+	bool deferedgeblank = denise_defer_blanks();
 
 	if ((denise_hblank_extra_left[1] > visible_left_border || visible_right_border > denise_hblank_extra_right[1]) && currprefs.gfx_overscanmode < OVERSCANMODE_EXTREME) {
 		int ww1 = denise_hblank_extra_left[1] > visible_left_border ? (denise_hblank_extra_left[1] - visible_left_border) << 0 : 0;
@@ -6461,7 +6502,11 @@ static void edgeblanking(int hbstrt_offset, int hbstop_offset, int internal_pixe
 						w -= wadd;
 					}
 					if (w > 0) {
-						memset(p1, DEBUG_TVOVERSCAN_H_GRAYSCALE_RIGHT, w * sizeof(uae_u32));
+						if (deferedgeblank) {
+							markedgeblankline(gfx_ypos, how, addrdiff((uae_u8*)p1, xlinebuffer_start), w * sizeof(uae_u32));
+						} else {
+							memset(p1, DEBUG_TVOVERSCAN_H_GRAYSCALE_RIGHT, w * sizeof(uae_u32));
+						}
 						if (xlinebuffer_genlock && (i == 0 || i == 2)) {
 							uae_u8 *gp = xlinebuffer_genlock + (p1 - (uae_u32*)xlinebuffer);
 							memset(gp, 0xff, w);
@@ -6471,33 +6516,6 @@ static void edgeblanking(int hbstrt_offset, int hbstop_offset, int internal_pixe
 			}
 		}
 	}
-}
-
-static void blankline(void)
-{
-	if (xlinebuffer) {
-		memset(xlinebuffer_start, DEBUG_TVOVERSCAN_V_GRAYSCALE, xlinebuffer_end - xlinebuffer_start);
-		if (xlinebuffer2 && xlinebuffer != xlinebuffer2) {
-			memset(xlinebuffer2_start, DEBUG_TVOVERSCAN_V_GRAYSCALE, xlinebuffer2_end - xlinebuffer2_start);
-		}
-		if (xlinebuffer_genlock) {
-			memset(xlinebuffer_genlock_start, 0xff, xlinebuffer_genlock_end - xlinebuffer_genlock_start);
-		}
-	}
-}
-
-static void markblankline(int pos, enum nln_how how)
-{
-	if (!currprefs.monitoremu) {
-		blankline();
-		return;
-	}
-	if (blankline_state_count >= MAX_BLANKLINE_STATES) {
-		return;
-	}
-	struct blankline_state *bs = &blanklines[blankline_state_count++];
-	bs->ypos = pos;
-	bs->how = how;
 }
 
 static void draw_denise_line(int gfx_ypos, enum nln_how how, uae_u32 linecnt, int startpos, int startcycle, int endcycle, int skip_start, int skip_end, int dtotal,
@@ -6667,7 +6685,7 @@ static void draw_denise_line(int gfx_ypos, enum nln_how how, uae_u32 linecnt, in
 		}
 #endif
 
-		edgeblanking(hbstrt_offset, hbstop_offset, internal_pixel_start_cnt, denise_strlong_seen, lol, denise_lol_shift_prev);
+		edgeblanking(gfx_ypos, how, hbstrt_offset, hbstop_offset, internal_pixel_start_cnt, denise_strlong_seen, lol, denise_lol_shift_prev);
 
 		if (currprefs.display_calibration && xlinebuffer) {
 			emulate_black_level_calibration(buf1t, buf2t, bufdt, denise_endcycle, calib_start, calib_len);
@@ -7797,8 +7815,8 @@ void draw_denise_border_line_fast(int gfx_ypos, bool blank, enum nln_how how, st
 		return;
 	}
 	bool hiddenblank = this_line->linear_vpos >= denise_vblank_extra_bottom[1] || this_line->linear_vpos < denise_vblank_extra_top[1];
-	if (hiddenblank) {
-		markblankline(gfx_ypos, how);
+	if (hiddenblank && markblankline(gfx_ypos, how)) {
+		return;
 	}
 
 	uae_u32 *buf1p = buf1;
@@ -7864,7 +7882,7 @@ void draw_denise_border_line_fast(int gfx_ypos, bool blank, enum nln_how how, st
 			draw_blank_end();
 		}
 
-		edgeblanking(ls->hbstrt_offset, ls->hbstop_offset, ls->internal_pixel_start_cnt, ls->strlong_seen, ls->lol, ls->lol_shift_prev);
+		edgeblanking(gfx_ypos, how, ls->hbstrt_offset, ls->hbstop_offset, ls->internal_pixel_start_cnt, ls->strlong_seen, ls->lol, ls->lol_shift_prev);
 
 		if (need_genlock_data && gbuf && total > 0) {
 			int max = addrdiff(xlinebuffer_genlock_end, gbuf);
@@ -7928,8 +7946,8 @@ void draw_denise_bitplane_line_fast(int gfx_ypos, enum nln_how how, struct lines
 		return;
 	}
 	bool hiddenblank = this_line->linear_vpos >= denise_vblank_extra_bottom[1] || this_line->linear_vpos < denise_vblank_extra_top[1];
-	if (hiddenblank) {
-		markblankline(gfx_ypos, how);
+	if (hiddenblank && markblankline(gfx_ypos, how)) {
+		return;
 	}
 
 	uae_u32 *buf1p = buf1;
@@ -8224,7 +8242,7 @@ void draw_denise_bitplane_line_fast(int gfx_ypos, enum nln_how how, struct lines
 		}
 	}
 
-	edgeblanking(ls->hbstrt_offset, ls->hbstop_offset, ls->internal_pixel_start_cnt, ls->strlong_seen, ls->lol, ls->lol_shift_prev);
+	edgeblanking(gfx_ypos, how, ls->hbstrt_offset, ls->hbstop_offset, ls->internal_pixel_start_cnt, ls->strlong_seen, ls->lol, ls->lol_shift_prev);
 
 	if (ls->hstop_offset > diwlastword_total && ls->bpl1dat_trigger_offset >= 0) {
 		diwlastword_total = ls->hstop_offset;
@@ -8546,7 +8564,7 @@ void denise_handle_quick_strobe_queue(uae_u16 strobe, int strobe_pos, int endpos
 	} else {
 
 		updatelinedata(0);
-		denise_handle_quick_strobe(strobe, strobe_pos, endpos);
+		denise_handle_quick_strobe(strobe, strobe_pos);
 		update_overlapped_cycles(endpos);
 
 	}
@@ -8624,7 +8642,7 @@ void draw_denise_vsync_queue(int erase)
 	}
 }
 
-void denise_update_reg_queue(uae_u16 reg, uae_u16 v, uae_u32 linecnt)
+void denise_update_reg_queue(uae_u16 reg, uae_u16 v, struct fast_rga_queue *rgaq, int size)
 {
 	if (multithread_denise_active()) {
 
@@ -8639,19 +8657,22 @@ void denise_update_reg_queue(uae_u16 reg, uae_u16 v, uae_u32 linecnt)
 		q->linear_vpos_vb_end = linear_vpos_vb_end;
 		q->reg = reg;
 		q->val = v;
-		q->linecnt = linecnt;
+		if (size) {
+			memcpy(q->fast_rga_queue_data, rgaq, size * sizeof(struct fast_rga_queue));
+			q->fast_rga_queue_size = size;
+		}
 
 		addtowritequeue();
 
 	} else {
 
 		updatelinedata(0);
-		denise_update_reg(reg, v, linecnt);
+		denise_update_reg(reg, v, rgaq, size);
 
 	}
 }
 
-void denise_update_reg64_queue(uae_u16 reg, uae_u64 v, uae_u32 linecnt)
+void denise_update_reg64_queue(uae_u16 reg, uae_u64 v, struct fast_rga_queue *rgaq, int size)
 {
 	if (multithread_denise_active()) {
 
@@ -8666,18 +8687,20 @@ void denise_update_reg64_queue(uae_u16 reg, uae_u64 v, uae_u32 linecnt)
 		q->linear_vpos_vb_end = linear_vpos_vb_end;
 		q->reg = reg;
 		q->val64 = v;
-		q->linecnt = linecnt;
+		if (size) {
+			memcpy(q->fast_rga_queue_data, rgaq, size * sizeof(struct fast_rga_queue));
+			q->fast_rga_queue_size = size;
+		}
 
 		addtowritequeue();
 
 	} else {
 
 		updatelinedata(0);
-		denise_update_reg64(reg, v, linecnt);
+		denise_update_reg64(reg, v, rgaq, size);
 
 	}
 }
-
 
 void denise_store_restore_registers_queue(bool store, uae_u32 linecnt)
 {

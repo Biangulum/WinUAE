@@ -59,7 +59,7 @@ mount_dir=""
 
 cleanup() {
     if [[ -n "${mount_dir}" && -d "${mount_dir}" ]]; then
-        hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 || true
+        "${script_dir}/macos-detach-dmg.sh" "${mount_dir}" || true
         rmdir "${mount_dir}" >/dev/null 2>&1 || true
     fi
 }
@@ -97,6 +97,24 @@ apply_volume_icon() {
 
 apply_volume_icon "${staging_dir}"
 
+# hdiutil intermittently fails with "Resource busy" on GitHub's macOS
+# runners while something else still holds the image, so retry the steps
+# that create and convert it. Detaching goes through macos-detach-dmg.sh.
+hdiutil_retry() {
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if hdiutil "$@"; then
+            return 0
+        fi
+        if [[ "${attempt}" -lt 5 ]]; then
+            echo "hdiutil $1 failed (attempt ${attempt}/5), retrying" >&2
+            sleep $((attempt * 5))
+        fi
+    done
+    echo "error: hdiutil $1 failed after 5 attempts" >&2
+    return 1
+}
+
 detach_existing_volume_mount() {
     local target_mount="/Volumes/${volume_name}"
 
@@ -111,7 +129,7 @@ detach_existing_volume_mount() {
     fi
 
     echo "detaching existing ${target_mount} before creating the WinUAE DMG"
-    hdiutil detach "${target_mount}" -quiet
+    "${script_dir}/macos-detach-dmg.sh" "${target_mount}"
     for _ in {1..20}; do
         if [[ ! -e "${target_mount}" ]]; then
             return
@@ -132,7 +150,7 @@ fi
 cp "${background_source}" "${background_tiff}"
 
 detach_existing_volume_mount
-hdiutil create -volname "${volume_name}" -srcfolder "${staging_dir}" -fs HFS+ -format UDRW -ov "${rw_dmg}" >/dev/null
+hdiutil_retry create -volname "${volume_name}" -srcfolder "${staging_dir}" -fs HFS+ -format UDRW -ov "${rw_dmg}" >/dev/null
 mount_dir="$(hdiutil attach "${rw_dmg}" -readwrite -noverify -noautoopen | awk -F '\t' '/\/Volumes\// { print $NF; exit }')"
 if [[ -z "${mount_dir}" || ! -d "${mount_dir}" ]]; then
     echo "error: failed to mount ${rw_dmg}" >&2
@@ -236,9 +254,11 @@ if [[ -f "${volume_icon}" ]] && command -v SetFile >/dev/null 2>&1 && command -v
 fi
 
 sync
-hdiutil detach "${mount_dir}" -quiet
-mount_dir=""
-hdiutil convert "${rw_dmg}" -format UDZO -imagekey zlib-level=9 -o "${final_dmg}" -ov >/dev/null
+# The EXIT trap only covers failures before this point; the final detach
+# retries on its own and must not be repeated by the trap.
+trap - EXIT
+"${script_dir}/macos-detach-dmg.sh" "${mount_dir}"
+hdiutil_retry convert "${rw_dmg}" -format UDZO -imagekey zlib-level=9 -o "${final_dmg}" -ov >/dev/null
 
 dmg_codesign_identity="${WINUAE_DMG_CODESIGN_IDENTITY:-${WINUAE_CODESIGN_IDENTITY:-}}"
 if [[ -n "${dmg_codesign_identity}" && "${dmg_codesign_identity}" != "-" ]] && command -v codesign >/dev/null 2>&1; then
