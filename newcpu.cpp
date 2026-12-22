@@ -5,6 +5,7 @@
 *
 * (c) 1995 Bernd Schmidt
 */
+// Modified 2026 by Drazen Hudoletnjak: ARM64 memory barrier for the PPC when the 68k flushes its caches
 
 #define MMUOP_DEBUG 0
 #define DEBUG_CD32CDTVIO 0
@@ -1871,6 +1872,12 @@ void flush_cpu_caches_040(uae_u16 opcode)
 	if (cache & 2) {
 		uae_ppc_mark_code_cache_dirty();
 	}
+#ifdef _M_ARM64
+	// The PPC thread shares RAM with the 68k, and unlike x64 an ARM64 host
+	// can reorder the 68k's memory accesses. Software for real PPC boards
+	// flushes the 68k caches before it hands memory over, so order them here.
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
 #endif
 	mmu_flush_cache();
 }
