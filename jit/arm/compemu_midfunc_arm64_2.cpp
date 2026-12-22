@@ -30,7 +30,7 @@
  *  	File is included by compemu_support.cpp
  *
  */
-// Modified 2026 by Drazen Hudoletnjak: 32-bit results for constant registers, BFINS into its source register, NEGX flags, division flags and DIVS.L overflow
+// Modified 2026 by Drazen Hudoletnjak: 32-bit results for constant registers, BFINS into its source register, NEGX flags, division flags and DIVS.L overflow, C flag of ROL and ROR by a constant multiple of 64
 
 const uae_u32 ARM_CCR_MAP[] = { 0, ARM_C_FLAG, // 1 C
                                 ARM_V_FLAG, // 2 V
@@ -6334,7 +6334,7 @@ MENDFUNC(2,jnf_ROL_l,(RW4 d, RR4 i))
 MIDFUNC(2,jff_ROL_b,(RW1 d, RR4 i))
 {
 	if (isconst(i)) {
-		COMPCALL(jff_ROL_b_imm)(d, (uae_u8)live.state[i].val);
+		COMPCALL(jff_ROL_b_imm)(d, live.state[i].val & 0x3f);
 		return;
 	}
 
@@ -6374,7 +6374,7 @@ MENDFUNC(2,jff_ROL_b,(RW1 d, RR4 i))
 MIDFUNC(2,jff_ROL_w,(RW2 d, RR4 i))
 {
 	if (isconst(i)) {
-		COMPCALL(jff_ROL_w_imm)(d, (uae_u8)live.state[i].val);
+		COMPCALL(jff_ROL_w_imm)(d, live.state[i].val & 0x3f);
 		return;
 	}
 
@@ -6413,7 +6413,7 @@ MENDFUNC(2,jff_ROL_w,(RW2 d, RR4 i))
 MIDFUNC(2,jff_ROL_l,(RW4 d, RR4 i))
 {
 	if (isconst(i)) {
-		COMPCALL(jff_ROL_l_imm)(d, (uae_u8)live.state[i].val);
+		COMPCALL(jff_ROL_l_imm)(d, live.state[i].val & 0x3f);
 		return;
 	}
 
@@ -6962,7 +6962,7 @@ MENDFUNC(2,jnf_ROR_l,(RW4 d, RR4 i))
 MIDFUNC(2,jff_ROR_b,(RW1 d, RR4 i))
 {
 	if (isconst(i)) {
-		COMPCALL(jff_ROR_b_imm)(d, (uae_u8)live.state[i].val);
+		COMPCALL(jff_ROR_b_imm)(d, live.state[i].val & 0x3f);
 		return;
 	}
 
@@ -6990,7 +6990,7 @@ MENDFUNC(2,jff_ROR_b,(RW1 d, RR4 i))
 MIDFUNC(2,jff_ROR_w,(RW2 d, RR4 i))
 {
 	if (isconst(i)) {
-		COMPCALL(jff_ROR_w_imm)(d, (uae_u8)live.state[i].val);
+		COMPCALL(jff_ROR_w_imm)(d, live.state[i].val & 0x3f);
 		return;
 	}
 
@@ -7017,7 +7017,7 @@ MENDFUNC(2,jff_ROR_w,(RW2 d, RR4 i))
 MIDFUNC(2,jff_ROR_l,(RW4 d, RR4 i))
 {
 	if (isconst(i)) {
-		COMPCALL(jff_ROR_l_imm)(d, (uae_u8)live.state[i].val);
+		COMPCALL(jff_ROR_l_imm)(d, live.state[i].val & 0x3f);
 		return;
 	}
 
