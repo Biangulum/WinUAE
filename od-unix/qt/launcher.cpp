@@ -41,6 +41,7 @@
 #include "floppybridge_ui.h"
 #include "launcher.h"
 #include "mount_config.h"
+#include "include/mount_limits.h"
 #include "path_utils.h"
 #include "tchar.h"
 #include "target.h"
@@ -147,7 +148,7 @@ static void applyApplicationColors(QApplication &app, bool dark);
 /* QButtonGroup ids must not be -1 (it means auto-assign, and checkedId()
  * returns -1 for "no selection"). */
 static constexpr int FpuInternal = 1;
-static constexpr int MaxMountEntries = 8;
+static constexpr int MaxMountEntries = MOUNT_CONFIG_SIZE;
 static constexpr int MaxControllerUnits = 8;
 static constexpr int MaxCdSlots = 8;
 static constexpr int MaxRomBoards = 4;
@@ -6494,6 +6495,20 @@ private:
         return keys.contains(key) || floppyKeyDrive(key, QStringLiteral("type")) >= 0;
     }
 
+    // The core writes cache and memory sizes before the CPU model and
+    // address width. Loading those sizes against the previous machine can
+    // clear them. Reorder only the UI pass, preserving the file layout.
+    static WinUaeQtConfig::OrderedSettings controlSettings(const WinUaeQtConfig &config)
+    {
+        auto settings = config.orderedSettings();
+        std::stable_partition(settings.begin(), settings.end(), [](const WinUaeQtConfig::Setting &setting) {
+            const QString &key = setting.key;
+            return key != QStringLiteral("cachesize") && key != QStringLiteral("z3mem_size")
+                && key != QStringLiteral("megachipmem_size") && key != QStringLiteral("mbresmem_size");
+        });
+        return settings;
+    }
+
     void applyCorePreset(const WinUaeQtConfig &preset, bool quickstart)
     {
         const QStringList chipsetKeys = advancedChipsetPresetKeys();
@@ -6516,7 +6531,7 @@ private:
             setRomComboSelection(cartFile, QString());
             flashFile->clear();
         }
-        for (const WinUaeQtConfig::Setting &setting : preset.orderedSettings()) {
+        for (const WinUaeQtConfig::Setting &setting : controlSettings(preset)) {
             // The legacy cpu_type value cannot represent 68030/040/060.
             // Keep the modern CPU and FPU keys as the authoritative values.
             if (setting.key == QStringLiteral("cpu_type")) {
@@ -6526,11 +6541,6 @@ private:
                 corePresetSettings.insert(setting.key, setting.value);
                 applySetting(setting.key, setting.value);
             }
-        }
-        // Configs serialize the JIT cache before CPU/MMU settings. Apply it
-        // again once those controls describe the new machine.
-        if (quickstart && preset.settings().contains(QStringLiteral("cachesize"))) {
-            applySetting(QStringLiteral("cachesize"), preset.value(QStringLiteral("cachesize")));
         }
         updateFpuControls();
         updateCpuControlState();
@@ -13259,8 +13269,11 @@ private:
             }
         }
         const bool cycleExact = chipsetCycleExact && chipsetCycleExact->isChecked();
+        const bool fastestSelected = cpuSpeedButtons && cpuSpeedButtons->checkedId() > 0;
         if (cpuSpeed) {
             cpuSpeed->setEnabled(!cycleExact);
+            const bool memoryOnly = memoryCycleExact && !cycleExact;
+            cpuSpeed->setMaximum(fastestSelected || memoryOnly ? 0 : 50);
         }
         if (cpuSpeedLabel) {
             cpuSpeedLabel->setEnabled(!cycleExact);
@@ -16816,18 +16829,40 @@ private:
 
     QStringList uiOwnedMountKeys() const
     {
-        return {
-            QStringLiteral("filesystem2"),
-            QStringLiteral("hardfile2"),
-            QStringLiteral("uaehf0"),
-            QStringLiteral("uaehf1"),
-            QStringLiteral("uaehf2"),
-            QStringLiteral("uaehf3"),
-            QStringLiteral("uaehf4"),
-            QStringLiteral("uaehf5"),
-            QStringLiteral("uaehf6"),
-            QStringLiteral("uaehf7")
-        };
+        QStringList keys = { QStringLiteral("filesystem2"), QStringLiteral("hardfile2") };
+        for (int i = 0; i < MaxMountEntries; ++i) {
+            keys.append(QStringLiteral("uaehf%1").arg(i));
+        }
+        return keys;
+    }
+
+    void groupEditedInputMappings(WinUaeQtConfig &config) const
+    {
+        // The core reads device identity and flags before its buttons and
+        // axes. A new binding can otherwise land after a different device.
+        QStringList devices;
+        for (const QString &key : inputOwnedMappingKeys) {
+            const QString prefix = key.section(QLatin1Char('.'), 0, 3) + QLatin1Char('.');
+            if (!devices.contains(prefix)) {
+                devices.append(prefix);
+            }
+        }
+        for (const QString &prefix : devices) {
+            QStringList keys;
+            WinUaeQtConfig::OrderedSettings metadata, bindings;
+            for (const auto &setting : config.orderedSettings()) {
+                if (!setting.key.startsWith(prefix) || !winUaeQtIsInputDeviceConfigKey(setting.key)) {
+                    continue;
+                }
+                keys.append(setting.key);
+                if (winUaeQtIsInputWidgetMappingKey(setting.key)) {
+                    bindings.append(setting);
+                } else {
+                    metadata.append(setting);
+                }
+            }
+            config.applyRepeatedSettings(metadata + bindings, keys);
+        }
     }
 
     WinUaeQtConfig mergedConfig() const
@@ -16855,6 +16890,7 @@ private:
         }
         config.applySettings(WinUaeQtConfig::Settings(), portableOverrides);
         config.applySettings(currentSettings(), ownedKeys);
+        groupEditedInputMappings(config);
         config.applySettings(currentExpansionBoardSettings(), expansionKeys);
         config.applyRepeatedSettings(currentMountSettings(), mountKeys);
         moveQuickstartBeforeOverrides(config, expansionKeys, mountKeys);
@@ -17079,7 +17115,7 @@ private:
             }
         }
         moveQuickstartBeforeOverrides(loaded);
-        for (const WinUaeQtConfig::Setting &setting : loaded.orderedSettings()) {
+        for (const WinUaeQtConfig::Setting &setting : controlSettings(loaded)) {
             corePresetSettings.remove(hostSettingKey(setting.key));
             applySetting(hostSettingKey(setting.key), setting.value);
         }
