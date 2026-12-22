@@ -2,7 +2,8 @@
 
 Upstream WinUAE ships its third-party DLLs (sound backends, disk image
 plugins, ...) as prebuilt x86/x64 binaries, which a native ARM64 process
-cannot load. `build-deps.ps1` builds ARM64 versions from source.
+cannot load. `build-deps.ps1` builds ARM64 versions from source, except for
+the PowerPC plugin, which it downloads as a pinned prebuilt release.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File deps-build\build-deps.ps1
@@ -38,10 +39,11 @@ package. The fork's MSBuild settings are not applied to the CMake projects in
 | `enet` | `deps\lib\arm64\enet.lib` | [ENet](http://enet.bespin.org/) 1.2 | MIT |
 | `openal` | `OpenAL32.dll`, `deps\lib\arm64\OpenAL32.lib` | [OpenAL Soft](https://github.com/kcat/openal-soft) 1.25.2 with upstream fix 7f9c6de (MSVC 14.52) | LGPL 2.1 |
 | `floppybridge` | `plugins\FloppyBridge_arm64.dll` | [FloppyDriveBridge](https://github.com/RobSmithDev/FloppyDriveBridge) `710fa15` (1.6.0.5) | MPL 2.0 / GPL 2 or later |
+| `qemuuae` | `plugins\qemu-uae_arm64.dll` | [uae-ppc-plugin](https://github.com/reinauer/uae-ppc-plugin) release v11.2.0-2 (`bcd8be4`, QEMU 11.2.0), prebuilt | GPL 2 |
 
 Archives are checked against a pinned SHA-256, git sources against a pinned
-commit. All DLLs use the static C runtime, so no Visual C++ redistributable
-is needed.
+commit. The DLLs built here use the static C runtime and the PowerPC plugin
+uses the one included in Windows, so no Visual C++ redistributable is needed.
 
 The libraries linked into winuae (`lua` and `enet` statically, `openal`
 through its import library) are optional: `Directory.Build.Paths.targets`
@@ -76,6 +78,18 @@ Notes:
 - **floppybridge**: the ARM64 build of `floppybridge\floppybridge_lib.cpp`
   loads `FloppyBridge_arm64.dll` (upstream would look for
   `FloppyBridge_x64.dll` in any 64-bit build).
+- **qemuuae**: needed by the PowerPC accelerator boards (CyberStorm PPC,
+  Blizzard PPC); without it WinUAE uses a dummy PowerPC CPU. Building it takes
+  MSYS2's CLANGARM64 toolchain on an ARM64 machine, so the project's own
+  release is used. Its sources are the
+  [QEMU 11.2.0 tarball](https://download.qemu.org/qemu-11.2.0.tar.xz)
+  (SHA-256 `baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5`)
+  and the patches and build script at
+  [`bcd8be4`](https://github.com/reinauer/uae-ppc-plugin/tree/bcd8be4fe396964574f4f87792a34ef438cafc4e),
+  the revision upstream's `tools/build-qemu-uae-via-builder.sh` pins; raise
+  both together. The DLL also contains GLib, libintl and libiconv (LGPL 2.1 or
+  later) and zlib, statically linked from MSYS2 packages. The release zip has
+  no licence texts, so the script takes them from the QEMU v11.2.0 commit.
 
 The build scripts in this folder are under the GNU GPL version 2, like the
 rest of the fork; the shims in `capsimg\` are under the MIT licence stated in

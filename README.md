@@ -23,7 +23,8 @@ To build locally (Visual Studio 2026 with the C++ and ARM64 build tools, git):
    into `deps\` (giving `deps\include` and `deps\lib`). Nothing is needed in
    `C:\dev` or `D:\Amiga`: `Directory.Build.props` redirects those paths.
 2. Build the Arm64 runtime libraries (PortAudio, CAPSImg, UnRAR, FloppyBridge,
-   OpenAL Soft, Lua, ENet) from source, see [deps-build](deps-build/README.md):
+   OpenAL Soft, Lua, ENet) from source and download the prebuilt PowerPC plugin
+   (QEMU-UAE), see [deps-build](deps-build/README.md):
    `powershell -ExecutionPolicy Bypass -File deps-build\build-deps.ps1`
 3. Build `winuae_arm64.slnf` (FullRelease, ARM64) in Visual Studio, or
    `msbuild winuae_arm64.slnf -p:Configuration=FullRelease -p:Platform=ARM64`.

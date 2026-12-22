@@ -18,7 +18,9 @@
   (plugin DLLs), with each library's licence text in deps\bin\arm64\licenses\.
   Directory.Build.Paths.targets copies deps\bin\arm64\ into out\ after every
   ARM64 build of winuae. The third-party sources are not part of this
-  repository; only the files in deps-build\ are.
+  repository; only the files in deps-build\ are. The one exception is the
+  qemu-uae PowerPC plugin, which is downloaded as a pinned prebuilt release
+  (see Build-QemuUae).
 
   Usage:
     powershell -ExecutionPolicy Bypass -File deps-build\build-deps.ps1
@@ -91,18 +93,22 @@ function Get-Source([string]$Name, [string]$Url, [string]$Commit) {
 	return $dir
 }
 
+# Downloads $Url to $File unless it is already there with the right SHA-256.
+function Get-Download([string]$File, [string]$Url, [string]$Sha256) {
+	New-Item -ItemType Directory -Force (Split-Path $File) | Out-Null
+	if (-not (Test-Path $File) -or (Get-FileHash -Algorithm SHA256 $File).Hash -ne $Sha256) {
+		Invoke-Native $Curl @('-sfL', '--retry', '3', '-o', $File, $Url)
+	}
+	$hash = (Get-FileHash -Algorithm SHA256 $File).Hash
+	if ($hash -ne $Sha256) { throw "$File has SHA-256 $hash, expected $Sha256" }
+}
+
 # Downloads $Url into deps\dl, checks its SHA-256 and extracts it into a fresh
 # deps\src\$Name; returns the extracted folder (the archive's top-level folder
 # when it has exactly one).
 function Get-Archive([string]$Name, [string]$Url, [string]$Sha256) {
-	$dlDir = Join-Path $Deps 'dl'
-	New-Item -ItemType Directory -Force $dlDir | Out-Null
-	$file = Join-Path $dlDir ([IO.Path]::GetFileName($Url))
-	if (-not (Test-Path $file) -or (Get-FileHash -Algorithm SHA256 $file).Hash -ne $Sha256) {
-		Invoke-Native $Curl @('-sfL', '--retry', '3', '-o', $file, $Url)
-	}
-	$hash = (Get-FileHash -Algorithm SHA256 $file).Hash
-	if ($hash -ne $Sha256) { throw "$file has SHA-256 $hash, expected $Sha256" }
+	$file = Join-Path $Deps "dl\$([IO.Path]::GetFileName($Url))"
+	Get-Download $file $Url $Sha256
 	$dir = Join-Path $SrcDir $Name
 	New-CleanDir $dir
 	Invoke-Native $Tar @('-xf', $file, '-C', $dir)
@@ -297,6 +303,31 @@ function Build-FloppyBridge {
 	Install-Licence 'floppybridge' @((Join-Path $src 'GPL2.txt'), (Join-Path $src 'MPL2.txt'))
 }
 
+# QEMU-UAE PowerPC plugin 11.2.0-2 (GPL 2), needed by the PowerPC accelerator
+# boards. WinUAE loads it as qemu-uae_arm64.dll. Unlike the other components
+# this is the prebuilt release of reinauer/uae-ppc-plugin: building it takes
+# MSYS2's CLANGARM64 toolchain on an ARM64 machine. The release was built from
+# commit bcd8be4, the revision upstream's tools\build-qemu-uae-via-builder.sh
+# pins, with QEMU 11.2.0 and that commit's patches. Its zip has no licence
+# texts, so they are taken from the QEMU v11.2.0 commit; COPYING.LIB (LGPL 2.1)
+# also covers the statically linked GLib, libintl and libiconv.
+function Build-QemuUae {
+	$src = Get-Archive 'qemu-uae' 'https://github.com/reinauer/uae-ppc-plugin/releases/download/v11.2.0-2/qemu-uae-11.2.0-2-windows-arm64.zip' '283ED2CB62FF3D88CFD46D61FF90447A860E4C1D59E2202CCC2F31EB8D42816E'
+	$qemu = 'https://raw.githubusercontent.com/qemu/qemu/88504569ca0b866453260fbc01f7990bbbf40b47'
+	$licences = [ordered]@{
+		'COPYING'     = 'DD3CE02338C3A48ABB6BA59B48809F7108A8BD242CB0CC8BE90DAAFA30707C28'
+		'COPYING.LIB' = '31C90CE76B6F5AAB90A205851E71D5C27E31C0AA3D7017A4383B98A6FE3F1FAA'
+		'LICENSE'     = '139C64B7A9AE62858FF969AAE622ECFCF4F1519655BD92D2E70A1A2FB615690E'
+	}
+	$licenceFiles = foreach ($name in $licences.Keys) {
+		$file = Join-Path $Deps "dl\qemu-11.2.0\$name"
+		Get-Download $file "$qemu/$name" $licences[$name]
+		$file
+	}
+	Install-File (Join-Path $src 'qemu-uae_arm64.dll') $PluginDir 'qemu-uae_arm64.dll'
+	Install-Licence 'qemu-uae' $licenceFiles
+}
+
 # --- main -------------------------------------------------------------------
 
 $Components = [ordered]@{
@@ -307,6 +338,7 @@ $Components = [ordered]@{
 	enet      = { Build-ENet }
 	openal    = { Build-OpenAL }
 	floppybridge = { Build-FloppyBridge }
+	qemuuae   = { Build-QemuUae }
 }
 
 # "-Only a,b" arrives as one string when the script is run with -File.
