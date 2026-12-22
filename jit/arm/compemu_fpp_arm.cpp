@@ -7,7 +7,7 @@
   * Adapted for JIT compilation (c) Bernd Meyer, 2000
   * Modified 2005 Peter Keunecke
  */
-// Modified 2026 by Drazen Hudoletnjak: FMOVECR 10^8, untranslated operations with (An)+ and -(An)
+// Modified 2026 by Drazen Hudoletnjak: FMOVECR 10^8, untranslated operations with (An)+ and -(An), large integer constants, exact FMOD/FREM, FPCR single precision
 
 #include <cmath>
 
@@ -110,7 +110,7 @@ STATIC_INLINE int comp_fp_get (uae_u32 opcode, uae_u16 extra, int treg)
 					uae_s32 li = comp_get_ilong(m68k_pc_offset - 4);
 					float si = (float)li;
 
-					if (li == (int)si) {
+					if ((double)li == (double)si) { /* (int)si saturates for 0x7fffffff */
 						    //write_log ("converted immediate LONG constant to SINGLE\n");
 						fmov_s_ri(treg, *(uae_u32 *)&si);
 						return 1;
@@ -473,7 +473,7 @@ static bool comp_fp_op_translated (int opmode)
 		case 0x08: case 0x09: case 0x0a: case 0x0c: case 0x0d: case 0x0e:
 		case 0x0f: case 0x10: case 0x11: case 0x12: case 0x14: case 0x15:
 		case 0x16: case 0x18: case 0x19: case 0x1a: case 0x1c: case 0x1d:
-		case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
+		case 0x20: case 0x22: case 0x23: case 0x24:
 		case 0x27: case 0x28: case 0x38: case 0x3a: case 0x40: case 0x41:
 		case 0x44: case 0x45: case 0x58: case 0x5a: case 0x5c: case 0x5e:
 		case 0x60: case 0x62: case 0x63: case 0x64: case 0x66: case 0x67:
@@ -482,6 +482,20 @@ static bool comp_fp_op_translated (int opmode)
 		default:
 			return false;
 	}
+}
+
+/* The interpreter rounds the results of these operations to the precision that
+ * FPCR selects. As for the FSxxx operations, only done if strict. */
+STATIC_INLINE void comp_fp_round_fpcr (int opmode, int dreg)
+{
+#if defined(CPU_AARCH64)
+	if (!currprefs.fpu_strict)
+		return;
+	/* not FSxxx, FDxxx, FINT, FSGLDIV and FSGLMUL */
+	if (opmode >= 0x40 || opmode == 0x01 || opmode == 0x24 || opmode == 0x27)
+		return;
+	fround_fpcr_r (dreg);
+#endif
 }
 
 void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
@@ -709,6 +723,10 @@ void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
 		  dont_care_fflags ();
 		  if ((extra & 0xfc00) == 0x5c00) { /* FMOVECR */
 			  //write_log (_T("JIT FMOVECR %x\n"), opmode);
+			  if (currprefs.fpu_strict) { /* depends on FPCR */
+				  FAIL (1);
+				  return;
+			  }
 			  switch (opmode) {
 				  case 0x00:
 				    fmov_d_rm (dreg, (uintptr)&dhex_pi);
@@ -785,6 +803,8 @@ void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
 			  return;
 		  }
 		  if (!opmode) { /* FMOVE  <EA>,FPx */
+			  if (prec != 1)
+				  comp_fp_round_fpcr (opmode, dreg);
 			  fmov_rr (FP_RESULT, dreg);
 			  return;
 		  }
@@ -871,8 +891,10 @@ void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
 			    fdiv_rr (dreg, sreg);
 			    break;
 			  case 0x21: /* FMOD */
-			    fmod_rr (dreg, sreg);
-			    break;
+			  case 0x25: /* FREM */
+			    /* must be exact and set the quotient in FPSR */
+			    FAIL (1);
+			    return;
 			  case 0x22: /* FADD */
 			    fadd_rr (dreg, sreg);
 			    break;
@@ -887,9 +909,6 @@ void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
 			    if (!currprefs.fpu_strict) /* faster, but less strict rounding */
 				    break;
 			    fcuts_r (dreg);
-			    break;
-			  case 0x25: /* FREM */
-			    frem1_rr (dreg, sreg);
 			    break;
         case 0x27: /* FSGLMUL */
 			    fsglmul_rr (dreg, sreg);
@@ -985,6 +1004,7 @@ void comp_fpp_opp (uae_u32 opcode, uae_u16 extra)
 			    FAIL (1);
 			    return;
       }
+		  comp_fp_round_fpcr (opmode, dreg);
 		  fmov_rr (FP_RESULT, dreg);
 		  return;
 		default:

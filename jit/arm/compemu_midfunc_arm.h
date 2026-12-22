@@ -30,6 +30,7 @@
  *  	File is included by compemu.h
  *
  */
+// Modified 2026 by Drazen Hudoletnjak: fround_fpcr_r
 
 // Arm optimized midfunc
 DECLARE_MIDFUNC(arm_ADD_l(RW4 d, RR4 s));
@@ -98,6 +99,7 @@ DECLARE_MIDFUNC(frndintz_rr(FW d, FR s));
 DECLARE_MIDFUNC(fmod_rr(FRW d, FR s));
 DECLARE_MIDFUNC(fsgldiv_rr(FRW d, FR s));
 DECLARE_MIDFUNC(fcuts_r(FRW r));
+DECLARE_MIDFUNC(fround_fpcr_r(FRW r)); // ARM64 only
 DECLARE_MIDFUNC(frem1_rr(FRW d, FR s));
 DECLARE_MIDFUNC(fsglmul_rr(FRW d, FR s));
 DECLARE_MIDFUNC(fmovs_rr(FW d, FR s));

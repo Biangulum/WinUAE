@@ -28,7 +28,7 @@
  *       to additional_mem + ADDITIONAL_MEMSIZE + BARRIER) is allocated in lower
  *       32 bit address space. See alloc_AmigaMem() in generic_mem.cpp.
  */
-// Modified 2026 by Drazen Hudoletnjak: write back registers and PC before an exception
+// Modified 2026 by Drazen Hudoletnjak: write back registers and PC before an exception, FScc true, FSGLMUL/FSGLDIV range, FPCR single precision
 
 #include "flags_arm.h"
 #include <cmath>
@@ -480,8 +480,7 @@ STATIC_INLINE void compemu_raw_handle_except(IM32 cycles, uae_u32 instruction_pc
 {
 	uae_u32* branchadd;
 
-	clobber_flags();
-
+	// The test does not change the flags, only the exception path saves them
 	uintptr idx = (uintptr)(&regs.jit_exception) - (uintptr)(&regs);
 	LDR_wXi(REG_WORK1, R_REGSTRUCT, idx);
 	branchadd = (uae_u32*)get_target();
@@ -493,12 +492,14 @@ STATIC_INLINE void compemu_raw_handle_except(IM32 cycles, uae_u32 instruction_pc
 	bigstate saved_live = live;
 	uae_u8* saved_comp_pc_p = comp_pc_p;
 	uae_u32 saved_pc_offset = m68k_pc_offset;
+	bool saved_carry_inverted = flags_carry_inverted;
 	flush(1);
 	compemu_raw_set_pc_i((uintptr)comp_pc_p); // also sets regs.instruction_pc
 	compemu_raw_mov_l_mi((uintptr)&regs.instruction_pc, instruction_pc);
 	live = saved_live;
 	comp_pc_p = saved_comp_pc_p;
 	m68k_pc_offset = saved_pc_offset;
+	flags_carry_inverted = saved_carry_inverted;
 
 	LOAD_U32(REG_PAR1, cycles);
 	uae_u32* branchadd2 = (uae_u32*)get_target();
@@ -931,12 +932,39 @@ LOWFUNC(NONE,NONE,2,raw_fmod_rr,(FRW d, FR s))
 }
 LENDFUNC(NONE,NONE,2,raw_fmod_rr,(FRW d, FR s))
 
+// Round the mantissa of SCRATCH_F64_1 to single precision and keep the exponent
+// range of a double, like fp_sglmul() and fp_sgldiv()
+STATIC_INLINE void raw_fround_sgl_mantissa(void)
+{
+	FMOV_xd(REG_WORK1, SCRATCH_F64_1);
+	UBFX_xxii(REG_WORK2, REG_WORK1, 52, 11);
+	uae_u32* branch_zero = (uae_u32*)get_target();
+	CBZ_wi(REG_WORK2, 0);             // zero or denormal: nothing to round
+	ADD_wwi(REG_WORK3, REG_WORK2, 1);
+	TBNZ_wii(REG_WORK3, 11, 11);      // infinity or NaN: only convert
+
+	MOV_xi(REG_WORK3, 1023);
+	BFI_xxii(REG_WORK1, REG_WORK3, 52, 11); // 1.0 <= |value| < 2.0
+	FMOV_dx(SCRATCH_F64_1, REG_WORK1);
+	FCVT_sd(SCRATCH_F64_1, SCRATCH_F64_1);
+	FCVT_ds(SCRATCH_F64_1, SCRATCH_F64_1);
+	FMOV_xd(REG_WORK1, SCRATCH_F64_1);
+	SUB_wwi(REG_WORK2, REG_WORK2, 1023);
+	ADD_xxxLSLi(REG_WORK1, REG_WORK1, REG_WORK2, 52);
+	FMOV_dx(SCRATCH_F64_1, REG_WORK1);
+	B_i(3);                           // end
+
+	FCVT_sd(SCRATCH_F64_1, SCRATCH_F64_1);
+	FCVT_ds(SCRATCH_F64_1, SCRATCH_F64_1);
+	// end
+	write_jmp_target(branch_zero, (uintptr)get_target());
+}
+
 LOWFUNC(NONE,NONE,2,raw_fsgldiv_rr,(FRW d, FR s))
 {
-	FCVT_sd(SCRATCH_F64_1, d);
-	FCVT_sd(SCRATCH_F64_2, s);
-	FDIV_sss(SCRATCH_F64_1, SCRATCH_F64_1, SCRATCH_F64_2);
-	FCVT_ds(d, SCRATCH_F64_1);
+	FDIV_ddd(SCRATCH_F64_1, d, s);
+	raw_fround_sgl_mantissa();
+	FMOV_dd(d, SCRATCH_F64_1);
 }
 LENDFUNC(NONE,NONE,2,raw_fsgldiv_rr,(FRW d, FR s))
 
@@ -946,6 +974,18 @@ LOWFUNC(NONE,NONE,1,raw_fcuts_r,(FRW r))
 	FCVT_ds(r, SCRATCH_F64_1);
 }
 LENDFUNC(NONE,NONE,1,raw_fcuts_r,(FRW r))
+
+// Round to single precision if FPCR selects it at run time
+LOWFUNC(NONE,READ,1,raw_fround_fpcr_r,(FRW r))
+{
+	compemu_raw_mov_l_rm(REG_WORK1, (uintptr)&regs.fpcr);
+	UBFX_wwii(REG_WORK1, REG_WORK1, 6, 2);
+	SUB_wwi(REG_WORK1, REG_WORK1, 1);
+	CBNZ_wi(REG_WORK1, 3);
+	FCVT_sd(SCRATCH_F64_1, r);
+	FCVT_ds(r, SCRATCH_F64_1);
+}
+LENDFUNC(NONE,READ,1,raw_fround_fpcr_r,(FRW r))
 
 LOWFUNC(NONE,NONE,2,raw_frem1_rr,(FRW d, FR s))
 {
@@ -957,10 +997,9 @@ LENDFUNC(NONE,NONE,2,raw_frem1_rr,(FRW d, FR s))
 
 LOWFUNC(NONE,NONE,2,raw_fsglmul_rr,(FRW d, FR s))
 {
-	FCVT_sd(SCRATCH_F64_1, d);
-	FCVT_sd(SCRATCH_F64_2, s);
-	FMUL_sss(SCRATCH_F64_1, SCRATCH_F64_1, SCRATCH_F64_2);
-	FCVT_ds(d, SCRATCH_F64_1);
+	FMUL_ddd(SCRATCH_F64_1, d, s);
+	raw_fround_sgl_mantissa();
+	FMOV_dd(d, SCRATCH_F64_1);
 }
 LENDFUNC(NONE,NONE,2,raw_fsglmul_rr,(FRW d, FR s))
 
@@ -1162,6 +1201,10 @@ LOWFUNC(NONE,NONE,2,raw_fp_fscc_ri,(RW4 d, int cc))
 	switch (cc) {
 		case NATIVE_CC_F_NEVER:
 			CLEAR_LOW8_xx(d, d);
+			break;
+
+		case NATIVE_CC_AL:
+			SET_LOW8_xx(d, d);
 			break;
 
 		case NATIVE_CC_NE: // Set if not equal

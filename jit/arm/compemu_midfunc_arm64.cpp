@@ -30,7 +30,7 @@
  *  	File is included by compemu_support.cpp
  *
  */
-// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions
+// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, FPCR single precision
 
 /********************************************************************
  * CPU functions exposed to gencomp. Both CREATE and EMIT time      *
@@ -1116,6 +1116,14 @@ MIDFUNC(1,fcuts_r,(FRW r))
 	f_unlock(r);
 }
 MENDFUNC(1,fcuts_r,(FRW r))
+
+MIDFUNC(1,fround_fpcr_r,(FRW r))
+{
+	r = f_rmw(r);
+	raw_fround_fpcr_r(r);
+	f_unlock(r);
+}
+MENDFUNC(1,fround_fpcr_r,(FRW r))
 
 MIDFUNC(2,frem1_rr,(FRW d, FR s))
 {

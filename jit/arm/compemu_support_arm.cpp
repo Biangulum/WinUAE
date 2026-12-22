@@ -28,7 +28,7 @@
  * along with ARAnyM; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
-// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, complete state for exceptions (ARM64)
+// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, divisions and FPU conditions, complete state for exceptions (ARM64)
 #include "sysdeps.h"
 
 #include <math.h>
@@ -325,6 +325,17 @@ static inline unsigned int cft_map(unsigned int f)
 #endif
 #endif
 }
+
+#if defined(CPU_AARCH64)
+/* DIVS and DIVL leave some flags unchanged on overflow and division by zero.
+ * 68020/030: only V, by DIVS.L and DIVSL.L with a zero divisor. */
+static bool div_keeps_flags(uae_u32 opcode)
+{
+    int mnemo = table68k[cft_map(opcode)].mnemo;
+
+    return mnemo == i_DIVL || (mnemo == i_DIVS && currprefs.cpu_model >= 68040);
+}
+#endif
 
 uae_u8* start_pc_p;
 uae_u32 start_pc;
@@ -2473,7 +2484,13 @@ static void fflags_into_flags_internal(void)
     int r = f_readreg(FP_RESULT);
     raw_fflags_into_flags(r);
     f_unlock(r);
+#if defined(CPU_AARCH64)
+    // Only the next emitted instructions use the FPU condition. The integer
+    // condition codes stay in FLAGTMP, where clobber_flags() has put them.
+    flags_carry_inverted = false;
+#else
     live_flags();
+#endif
 }
 
 /********************************************************************
@@ -3852,6 +3869,14 @@ void build_comp(void)
             prop[cft_map(opcode)].use_flags |= FLAG_CZNV;
             nfcompfunctbl[cft_map(opcode)] = compfunctbl[cft_map(opcode)];
         }
+#if defined(CPU_AARCH64)
+        /* The stack frame of a division by zero always contains the flags */
+        if (table68k[opcode].mnemo == i_DIVS || table68k[opcode].mnemo == i_DIVL) {
+            if (div_keeps_flags(cft_map(opcode)))
+                prop[cft_map(opcode)].use_flags |= FLAG_CZNV;
+            nfcompfunctbl[cft_map(opcode)] = compfunctbl[cft_map(opcode)];
+        }
+#endif
         /* Unconditional jumps don't evaluate condition codes, so they
          * don't actually use any flags themselves */
         if (prop[cft_map(opcode)].cflow & fl_const_jump)
@@ -4271,10 +4296,15 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
 
                     /* BTST, BCHG, BCLR and BSET only set Z */
                     untouched_live_flags = liveflags[i + 1] & ~prop[opcode].set_flags & FLAG_CZNV;
+#if defined(CPU_AARCH64)
+                    if (div_keeps_flags(opcode))
+                        save_flags();
+#endif
                     comptbl[opcode](opcode);
                     untouched_live_flags = 0;
                     freescratch();
-                    if (!(liveflags[i + 1] & FLAG_CZNV)) {
+                    /* An exception needs them for the stack frame */
+                    if (!(liveflags[i + 1] & FLAG_CZNV) && !may_raise_exception) {
                         /* We can forget about flags */
                         dont_care_flags();
                     }
@@ -4316,6 +4346,8 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
                     compemu_raw_handle_except(scaled_cycles(totcycles));
 #endif
                     may_raise_exception = false;
+                    if (!(liveflags[i + 1] & FLAG_CZNV))
+                        dont_care_flags();
                 }
             }
             if (next_pc_p && taken_pc_p &&
