@@ -28,7 +28,7 @@
  * along with ARAnyM; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
-// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, divisions and FPU conditions, complete state for exceptions (ARM64)
+// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, divisions and FPU conditions, complete state for exceptions (ARM64), mark the FPU as used for FSAVE
 #include "sysdeps.h"
 
 #include <math.h>
@@ -336,6 +336,21 @@ static bool div_keeps_flags(uae_u32 opcode)
     return mnemo == i_DIVL || (mnemo == i_DIVS && currprefs.cpu_model >= 68040);
 }
 #endif
+
+/* Does the interpreter set regs.fpu_state for this instruction? See
+ * fpuop_arithmetic() and maybe_idle_state() in fpp.cpp. */
+static bool sets_fpu_state(uae_u32 opcode)
+{
+    switch (table68k[cft_map(opcode)].mnemo) {
+    case i_FPP:
+        return true;
+    case i_FBcc:
+    case i_FScc:
+        return currprefs.fpu_model == 68881 || currprefs.fpu_model == 68882;
+    default:
+        return false;
+    }
+}
 
 uae_u8* start_pc_p;
 uae_u32 start_pc;
@@ -4076,6 +4091,7 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
         int i;
         int r;
         int was_comp = 0;
+        bool fpu_state_set = false;
         uae_u8 liveflags[MAXRUN + 1];
         bool trace_in_rom = isinrom((uintptr)pc_hist[0].location) != 0;
 #if defined(CPU_AARCH64)
@@ -4302,6 +4318,13 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
 #endif
                     comptbl[opcode](opcode);
                     untouched_live_flags = 0;
+                    /* If the FPU is not marked as used, FSAVE stores a null frame and the
+                     * operating system loses FP0-FP7 when it switches to another task.
+                     * Once per block is enough, unless FRESTORE can come in between. */
+                    if (!failure && !fpu_state_set && sets_fpu_state(opcode)) {
+                        mov_l_mi((uintptr)&regs.fpu_state, 1);
+                        fpu_state_set = true;
+                    }
                     freescratch();
                     /* An exception needs them for the stack frame */
                     if (!(liveflags[i + 1] & FLAG_CZNV) && !may_raise_exception) {
@@ -4312,6 +4335,7 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
 
 
                 if (failure) {
+                    fpu_state_set = false;
                     if (was_comp) {
                         flush(1);
                         was_comp = 0;
