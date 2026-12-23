@@ -34,8 +34,9 @@ The generated sources are in the repository. To regenerate them, or to build
 the CPU tester generator, use `generators.proj` (see the comments in it):
 `msbuild generators.proj -p:Platform=ARM64`.
 
-[jitfuzz](jitfuzz/README.md) compares the Arm64 JIT with the interpreter; run it
-after a change in `jit\arm` or a merge from upstream.
+[jitfuzz](jitfuzz/README.md) compares the Arm64 JIT with the interpreter,
+and [aros-test](aros-test/README.md) does the same with programs under the
+built-in AROS ROM. Run both after a change in `jit\arm` or a merge from upstream.
 
 The rest of this file is upstream's README.
 
