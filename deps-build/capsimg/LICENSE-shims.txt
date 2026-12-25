@@ -1,6 +1,6 @@
 The MSVC build of this SPS decoder library (CAPSImg) also contains the build
 shims from deps-build\capsimg\ of the WinUAE fork at
-https://github.com/Biangulum/WinUAE (dirent and DllMain stand-ins), which are
+https://github.com/biangulum/WinUAE (dirent and DllMain stand-ins), which are
 licensed as follows. The library itself is under the SPS licence in
 LICENCE.txt.
 

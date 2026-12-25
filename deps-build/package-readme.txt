@@ -2,7 +2,7 @@ WinUAE Arm64 package (unofficial fork build)
 ============================================
 
 This is an unofficial, personal build of WinUAE by Toni Wilen for Windows 11
-on Arm64, made from the fork at https://github.com/Biangulum/WinUAE.
+on Arm64, made from the fork at https://github.com/biangulum/WinUAE.
 No support is provided. Please do not report problems with it to the
 WinUAE author.
 
