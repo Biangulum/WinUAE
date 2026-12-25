@@ -28,7 +28,7 @@
  * along with ARAnyM; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
-// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, divisions and FPU conditions, complete state for exceptions (ARM64), mark the FPU as used for FSAVE
+// Modified 2026 by Drazen Hudoletnjak: keep live condition codes over bit instructions, divisions and FPU conditions, complete state for exceptions (ARM64)
 #include "sysdeps.h"
 
 #include <math.h>
@@ -336,21 +336,6 @@ static bool div_keeps_flags(uae_u32 opcode)
     return mnemo == i_DIVL || (mnemo == i_DIVS && currprefs.cpu_model >= 68040);
 }
 #endif
-
-/* Does the interpreter set regs.fpu_state for this instruction? See
- * fpuop_arithmetic() and maybe_idle_state() in fpp.cpp. */
-static bool sets_fpu_state(uae_u32 opcode)
-{
-    switch (table68k[cft_map(opcode)].mnemo) {
-    case i_FPP:
-        return true;
-    case i_FBcc:
-    case i_FScc:
-        return currprefs.fpu_model == 68881 || currprefs.fpu_model == 68882;
-    default:
-        return false;
-    }
-}
 
 uae_u8* start_pc_p;
 uae_u32 start_pc;
@@ -4078,6 +4063,21 @@ static bool jit_trap_demote_opcode(uae_u32 op)
 }
 #endif
 
+/* Must compiled code for this instruction set regs.fpu_state, as
+ * fpuop_arithmetic() and maybe_idle_state() do in the interpreter? */
+static bool jit_sets_fpu_state(uae_u32 opcode)
+{
+    switch (table68k[cft_map(opcode)].mnemo) {
+    case i_FPP:
+        return true;
+    case i_FBcc:
+    case i_FScc:
+        return currprefs.fpu_model == 68881 || currprefs.fpu_model == 68882;
+    default:
+        return false;
+    }
+}
+
 void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
 {
     if (cache_enabled && compiled_code && currprefs.cpu_model >= 68020) {
@@ -4310,6 +4310,13 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
                     }
                     was_comp = 1;
 
+                    /* Otherwise FSAVE stores a null frame, and the OS loses
+                     * FP0-FP7 at a task switch. Once per block, and again
+                     * after an interpreted instruction: FRESTORE clears it. */
+                    if (!fpu_state_set && jit_sets_fpu_state(opcode)) {
+                        mov_l_mi((uintptr)&regs.fpu_state, 1);
+                        fpu_state_set = true;
+                    }
                     /* BTST, BCHG, BCLR and BSET only set Z */
                     untouched_live_flags = liveflags[i + 1] & ~prop[opcode].set_flags & FLAG_CZNV;
 #if defined(CPU_AARCH64)
@@ -4318,13 +4325,6 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
 #endif
                     comptbl[opcode](opcode);
                     untouched_live_flags = 0;
-                    /* If the FPU is not marked as used, FSAVE stores a null frame and the
-                     * operating system loses FP0-FP7 when it switches to another task.
-                     * Once per block is enough, unless FRESTORE can come in between. */
-                    if (!failure && !fpu_state_set && sets_fpu_state(opcode)) {
-                        mov_l_mi((uintptr)&regs.fpu_state, 1);
-                        fpu_state_set = true;
-                    }
                     freescratch();
                     /* An exception needs them for the stack frame */
                     if (!(liveflags[i + 1] & FLAG_CZNV) && !may_raise_exception) {
@@ -4335,11 +4335,11 @@ void compile_block(cpu_history* pc_hist, int blocklen, int totcycles)
 
 
                 if (failure) {
-                    fpu_state_set = false;
                     if (was_comp) {
                         flush(1);
                         was_comp = 0;
                     }
+                    fpu_state_set = false;
                     compemu_raw_mov_l_ri(REG_PAR1, (uae_u32)opcode);
                     compemu_raw_mov_l_rr(REG_PAR2, R_REGSTRUCT);
                     compemu_raw_set_pc_i((uintptr)pc_hist[i].location);
